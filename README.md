@@ -69,6 +69,8 @@ For a quick task, without an objective:
 | `/flow stop` and `/flow resume` | Stops for good, or continues a paused flow. |
 | `/refine [focus]` | Looks in the conversation for what is worth saving and proposes a small change. |
 | `/prime` | Opens the panel. `/prime reset` clears the Python variables. |
+| `/prime line` | Closes the line above the prompt, or brings it back. |
+| `/prime language [language]` | Says which language the mod speaks, or changes it. |
 
 You are the one who decides: Claude cannot create an objective or a gate, turn on autonomous mode or start a flow on its own.
 
@@ -76,13 +78,31 @@ The objective command is not called `/goal` because Claude Code already has a co
 
 ## What you see
 
-- **The line above the prompt** says that the mod is on and what it is doing. It has the Panel button and, in autonomous mode, Stop.
+- **The line above the prompt** says that the mod is on and what it is doing. It has the Panel button and, in autonomous mode, Stop. You can close it: it stays closed in the next sessions, until `/prime line`. The rest keeps working, and the panel still has Stop.
 - **The panel** has the objective, the gates with the output of the one that failed, how much of each limit is used and the steps of the flow. From it you run the gates, stop autonomous mode and stop the flow. In the desktop app you can minimize it: it then shows only the essential.
 - **Cards in the conversation**, in autonomous mode: the result of the gates at the end of each turn, and what it is waiting for when something runs in the background. Closing an objective also leaves a card, with the proof of each requirement. They are for you: Claude does not read them, and they spend no tokens. The last 30 stay.
 - **A line under each Python cell** has the last thing it printed, so you do not need to open the cell.
 - **The right-click menu**, only in the desktop app: on a one-line command, "Add as gate"; on selected text, "Set as objective". They write the command in the prompt, and you send it.
 
 Each app paints all this its own way.
+
+## Language
+
+The mod speaks English, Brazilian Portuguese and Spanish: the panel, the cards, the buttons, the descriptions of the commands, the answers and the messages it sends to Claude for you. The names of the commands and of their options stay the same.
+
+It finds your language by itself, in this order:
+
+1. what you chose in the mod;
+2. the `language` setting of Claude Code;
+3. the language of the system: the macOS preferences, and then `LC_ALL`, `LC_MESSAGES` and `LANG`.
+
+If your language is not one of the three, it speaks English. To change it, ask Claude ("put Prime in Spanish") or type:
+
+```text
+/prime language pt-BR
+```
+
+It takes `en`, `pt-BR`, `es` and `auto`, which goes back to following Claude Code and the system. The choice changes the open session at once and stays for the next ones.
 
 ## Each part in more detail
 

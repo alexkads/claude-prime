@@ -4,6 +4,8 @@ use pa_factory::types::Type;
 use pa_factory::{Diagnostic, Level, Machine, MachineKind, Work, compile, scan_library};
 use serde_json::{Map, Value, json};
 
+use crate::language::say;
+
 /// A Python step is a single call, and the Claude Code engine cuts it at ten minutes.
 pub const MAX_PYTHON_MS: u64 = 9 * 60 * 1000;
 
@@ -29,13 +31,19 @@ pub fn list(levels: &[Level]) -> Value {
 /// The second value is the level it came from.
 pub fn find(levels: &[Level], name: &str) -> Result<(Machine, String), String> {
     if name.is_empty() {
-        return Err("Say the name of the flow.".to_string());
+        return Err(say!(
+            "Say the name of the flow.",
+            "Diga o nome do fluxo.",
+            "Di el nombre del flujo."
+        ));
     }
     let found = scan_library(levels);
     let flow = found.resolve(name)?;
     if flow.kind != MachineKind::Directory {
-        return Err(format!(
-            "{name}: the MACHINE.md format does not run here, only a folder with machine.toml"
+        return Err(say!(
+            "{name}: the MACHINE.md format does not run here, only a folder with machine.toml",
+            "{name}: o formato MACHINE.md não roda aqui, só uma pasta com machine.toml",
+            "{name}: el formato MACHINE.md no se ejecuta aquí, solo una carpeta con machine.toml"
         ));
     }
     let machine = pa_factory::load_machine_dir(&flow.path).map_err(|problems| join(&problems))?;
@@ -53,26 +61,38 @@ pub fn unsupported(machine: &Machine) -> Vec<String> {
     for state in &machine.states {
         let id = &state.id;
         if state.resident {
-            problems.push(format!("{id}: resident is not supported"));
+            problems.push(say!(
+                "{id}: resident is not supported",
+                "{id}: resident não é aceito",
+                "{id}: resident no se admite"
+            ));
         }
         match &state.work {
             Work::Agent(agent) => {
                 if agent.thinking.is_some() {
-                    problems.push(format!(
-                        "{id}: thinking is not supported; Claude Code does not let a mod choose the effort of a subagent"
+                    problems.push(say!(
+                        "{id}: thinking is not supported; Claude Code does not let a mod choose the effort of a subagent",
+                        "{id}: thinking não é aceito; o Claude Code não deixa um mod escolher o esforço de um subagente",
+                        "{id}: thinking no se admite; Claude Code no deja que un mod elija el esfuerzo de un subagente"
                     ));
                 }
                 if let Some(model) = &agent.model
                     && !model_accepted(model)
                 {
-                    problems.push(format!(
-                        "{id}: model {model:?} does not run here; use haiku, sonnet, opus, fable or a claude-* id"
+                    problems.push(say!(
+                        "{id}: model {model:?} does not run here; use haiku, sonnet, opus, fable or a claude-* id",
+                        "{id}: o modelo {model:?} não roda aqui; use haiku, sonnet, opus, fable ou um id claude-*",
+                        "{id}: el modelo {model:?} no se ejecuta aquí; usa haiku, sonnet, opus, fable o un id claude-*"
                     ));
                 }
             }
             Work::Python(_) => {
                 if state.budget_ms.is_some_and(|ms| ms > MAX_PYTHON_MS) {
-                    problems.push(format!("{id}: a Python step takes at most 9 minutes"));
+                    problems.push(say!(
+                        "{id}: a Python step takes at most 9 minutes",
+                        "{id}: uma etapa Python leva no máximo 9 minutos",
+                        "{id}: un paso de Python dura como máximo 9 minutos"
+                    ));
                 }
             }
         }
@@ -111,8 +131,10 @@ pub fn read_params(machine: &Machine, text: &str) -> Result<Map<String, Value>, 
             .map(|p| p.name.as_str())
             .collect();
         let [only] = required.as_slice() else {
-            return Err(format!(
+            return Err(say!(
                 "Write each parameter as name=value. {}",
+                "Escreva cada parâmetro como nome=valor. {}",
+                "Escribe cada parámetro como nombre=valor. {}";
                 crate::text::params(machine)
             ));
         };
@@ -120,8 +142,10 @@ pub fn read_params(machine: &Machine, text: &str) -> Result<Map<String, Value>, 
     } else if let Some((first, _, _)) = marks.first()
         && !text[..*first].trim().is_empty()
     {
-        return Err(format!(
+        return Err(say!(
             "Did not understand {:?} before the parameters. {}",
+            "Não entendi {:?} antes dos parâmetros. {}",
+            "No entendí {:?} antes de los parámetros. {}";
             text[..*first].trim(),
             crate::text::params(machine)
         ));
@@ -138,7 +162,11 @@ pub fn read_params(machine: &Machine, text: &str) -> Result<Map<String, Value>, 
             Some(_) => serde_json::from_str(raw).unwrap_or_else(|_| json!(raw)),
         };
         if values.insert(name.to_string(), value).is_some() {
-            return Err(format!("Parameter {name} appeared twice."));
+            return Err(say!(
+                "Parameter {name} appeared twice.",
+                "O parâmetro {name} apareceu duas vezes.",
+                "El parámetro {name} apareció dos veces."
+            ));
         }
     }
     // compile checks the types and fills in the defaults.

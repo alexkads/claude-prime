@@ -4,8 +4,10 @@ import json
 import os
 import sys
 
+from messages import say
+
 if os.name == "nt":
-    print(json.dumps({"error": "prime works on macOS and Linux, not on Windows."}))
+    print(json.dumps({"error": say(json.load(sys.stdin), "windows")}))
     sys.exit()
 
 import difflib
@@ -28,7 +30,7 @@ def version():
     return digest.hexdigest()[:16]
 
 
-def program():
+def program(request):
     ready = DATA / "program" / version() / "bin" / "prime-flow"
     if ready.exists():
         return ready
@@ -36,14 +38,14 @@ def program():
     with open(DATA / "building", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not ready.exists():
-            build(ready.parent.parent)
+            build(ready.parent.parent, request)
     return ready
 
 
-def build(target):
+def build(target, request):
     cargo = shutil.which("cargo") or shutil.which("cargo", path=str(Path.home() / ".cargo" / "bin"))
     if not cargo:
-        raise RuntimeError("Flows need Rust to build their program the first time: https://rustup.rs")
+        raise RuntimeError(say(request, "needs_rust"))
     env = {**os.environ, "PATH": f"{Path(cargo).parent}:{os.environ.get('PATH', '')}"}
     with tempfile.TemporaryDirectory() as build_dir:
         r = subprocess.run(
@@ -55,7 +57,7 @@ def build(target):
         )
     if r.returncode != 0:
         shutil.rmtree(target, ignore_errors=True)
-        raise RuntimeError(f"The flow program did not build:\n{r.stderr[-1500:]}")
+        raise RuntimeError(say(request, "did_not_build", error=r.stderr[-1500:]))
     for old in target.parent.iterdir():
         if old != target:
             shutil.rmtree(old, ignore_errors=True)
@@ -129,7 +131,7 @@ def main():
         if project.resolve() == user.resolve():  # opened in the home folder: the flows are the user's own
             del request["levels"][0]
     try:
-        r = subprocess.run([program()], input=json.dumps(request), capture_output=True, text=True)
+        r = subprocess.run([program(request)], input=json.dumps(request), capture_output=True, text=True)
     except (RuntimeError, OSError) as error:
         print(json.dumps({"error": str(error)}))
         return

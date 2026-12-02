@@ -7,6 +7,8 @@ use pa_factory::types::{Type, describe, describe_record};
 use pa_factory::{Agent, Contract, Machine, State, Work};
 use serde_json::{Map, Value, json};
 
+use crate::language::say;
+
 const NO_VALUE: &str = "(no value)";
 
 /// The prompt of a subagent: context, task, rubric, inputs and how to deliver.
@@ -110,16 +112,20 @@ pub fn as_text(value: Option<&Value>) -> String {
 
 pub fn params(machine: &Machine) -> String {
     if machine.params.is_empty() {
-        return "This flow has no parameters.".to_string();
+        return say!(
+            "This flow has no parameters.",
+            "Este fluxo não tem parâmetros.",
+            "Este flujo no tiene parámetros."
+        );
     }
-    let mut text = "Parameters:".to_string();
+    let mut text = say!("Parameters:", "Parâmetros:", "Parámetros:");
     for param in &machine.params {
         let _ = write!(text, "\n- {} ({})", param.name, describe(&param.ty));
         match &param.default {
             Some(default) => {
-                let _ = write!(text, ", default {}", as_text(Some(default)));
+                text.push_str(&say!(", default {}", ", padrão {}", ", por defecto {}"; as_text(Some(default))));
             }
-            None => text.push_str(", required"),
+            None => text.push_str(&say!(", required", ", obrigatório", ", obligatorio")),
         }
         if let Some(description) = &param.description {
             let _ = write!(text, ": {description}");
@@ -131,11 +137,12 @@ pub fn params(machine: &Machine) -> String {
 /// What `/flow check` and the approval of a flow show.
 pub fn summary(machine: &Machine) -> String {
     let mut text = format!(
-        "{} v{}: {}\n{}\nSteps:",
+        "{} v{}: {}\n{}\n{}",
         machine.name,
         machine.version,
         machine.description,
-        params(machine)
+        params(machine),
+        say!("Steps:", "Etapas:", "Pasos:")
     );
     for state in &machine.states {
         let _ = write!(text, "\n- {}: {}", state.id, work(state));
@@ -165,11 +172,18 @@ pub fn steps(machine: &Machine) -> Value {
 
 fn work(state: &State) -> String {
     let mut text = match &state.work {
-        Work::Agent(a) => format!("agent {}", a.model.as_deref().unwrap_or("(default model)")),
+        Work::Agent(a) => match &a.model {
+            Some(model) => say!("agent {model}", "agente {model}", "agente {model}"),
+            None => say!(
+                "agent (default model)",
+                "agente (modelo padrão)",
+                "agente (modelo por defecto)"
+            ),
+        },
         Work::Python(p) => format!("Python {}:{}", p.file, p.function),
     };
     if let Some(each) = &state.foreach {
-        let _ = write!(text, ", one per item of {} (up to {})", each.over, each.max);
+        text.push_str(&say!(", one per item of {} (up to {})", ", um por item de {} (até {})", ", uno por elemento de {} (hasta {})"; each.over, each.max));
     }
     text
 }
@@ -178,9 +192,9 @@ fn next(state: &State) -> String {
     match &state.route {
         Some(route) => {
             let targets: Vec<&str> = route.arms.iter().map(|(_, t)| t.as_str()).collect();
-            targets.join(" or ")
+            targets.join(&say!(" or ", " ou ", " o "))
         }
-        None => state.next.join(" and "),
+        None => state.next.join(&say!(" and ", " e ", " y ")),
     }
 }
 

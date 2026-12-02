@@ -4,6 +4,7 @@
 //! what happened. The state of each run lives in `<root>/<id>/state.json`.
 
 mod approval;
+mod language;
 mod library;
 mod run;
 mod text;
@@ -17,6 +18,7 @@ use pa_factory::{Level, Machine, load_machine_dir};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use language::say;
 use run::{Event, Run};
 
 /// The name `flow.py` gives to the level of the project.
@@ -68,6 +70,15 @@ enum Request {
     },
 }
 
+/// What was asked, and the language of who reads the answer.
+#[derive(Deserialize)]
+struct Asked {
+    #[serde(default)]
+    language: String,
+    #[serde(flatten)]
+    request: Request,
+}
+
 fn main() {
     let response = read_request()
         .and_then(serve)
@@ -81,7 +92,7 @@ fn main() {
     }
 }
 
-fn read_request() -> Result<Request, String> {
+fn read_request() -> Result<Asked, String> {
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)
@@ -89,14 +100,13 @@ fn read_request() -> Result<Request, String> {
     serde_json::from_str(&input).map_err(|e| format!("invalid request: {e}"))
 }
 
-fn serve(request: Request) -> Result<Value, String> {
+fn serve(Asked { language, request }: Asked) -> Result<Value, String> {
+    language::choose(&language);
     match request {
         Request::List { levels } => Ok(library::list(&to_levels(levels))),
         Request::Check { levels, name } => {
             let (machine, source) = library::find(&to_levels(levels), &name)?;
-            Ok(
-                json!({ "text": format!("{}\nSource: {source}\nNo problems.", text::summary(&machine)) }),
-            )
+            Ok(json!({ "text": text::summary(&machine), "source": source }))
         }
         Request::Approve {
             levels,
@@ -107,7 +117,11 @@ fn serve(request: Request) -> Result<Value, String> {
             let text = if source == PROJECT {
                 approval::approve(&approved, &machine)?
             } else {
-                format!("{name} comes from {source}, not from the project: it needs no approval.")
+                say!(
+                    "{name} does not come from the project: it needs no approval.",
+                    "{name} não vem do projeto: não precisa de aprovação.",
+                    "{name} no viene del proyecto: no necesita aprobación."
+                )
             };
             Ok(json!({ "text": text }))
         }
@@ -152,7 +166,13 @@ fn start(
     let run_dir = root.join(format!("{started_at}-{}", std::process::id()));
     // A copy: editing the flow halfway does not change a run that already started.
     let copy = run_dir.join("flow").join(&machine.name);
-    approval::copy_dir(&machine.dir, &copy).map_err(|e| format!("could not copy the flow: {e}"))?;
+    approval::copy_dir(&machine.dir, &copy).map_err(|e| {
+        say!(
+            "could not copy the flow: {e}",
+            "não deu para copiar o fluxo: {e}",
+            "no se pudo copiar el flujo: {e}"
+        )
+    })?;
     // The copy that is approved or runs, and not the folder, which may have changed since.
     let machine = Machine {
         dir: machine.dir,
@@ -206,7 +226,7 @@ fn write_state(run_dir: &Path, state: &Run) -> Result<(), String> {
         fs::write(&new, serde_json::to_vec_pretty(state)?)?;
         fs::rename(&new, run_dir.join("state.json"))
     };
-    write().map_err(|e| format!("could not write the state in {}: {e}", run_dir.display()))
+    write().map_err(|e| say!("could not write the state in {}: {e}", "não deu para gravar o estado em {}: {e}", "no se pudo guardar el estado en {}: {e}"; run_dir.display()))
 }
 
 /// Keeps the latest runs, and no copy of a flow that was refused. Those under a day old stay: they
@@ -278,6 +298,21 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
+        // The mod finds the row of the refusal by these two, in any language.
+        let folder = format!("{}\n", refusal["folder"].as_str().unwrap());
+        for (language, said) in [("pt-BR", "Nada rodou"), ("es", "No se ejecutó nada")] {
+            let refusal = serve_json(json!({
+                "op": "start", "text": "mine", "cwd": dir, "root": dir.join("runs"), "approved": dir.join("approved"),
+                "levels": [{ "name": "project", "dir": dir.join("flows") }], "language": language,
+            }))
+            .unwrap()["refusal"]
+                .take();
+            let text = refusal["text"].as_str().unwrap();
+            assert!(text.contains(said) && text.contains(&folder), "{text}");
+            assert!(text.ends_with("/flow approve mine"), "{text}");
+        }
+        assert!(text.contains(&folder) && text.ends_with("/flow approve mine"));
+
         assert_eq!(refusal["saved"], json!(null));
         assert_eq!(refusal["steps"][0]["python"], true);
 

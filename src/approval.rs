@@ -2,7 +2,6 @@
 //! exactly these files. What was approved is kept as a copy, and the run is compared with it.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,12 +9,16 @@ use std::path::{Path, PathBuf};
 use pa_factory::Machine;
 use serde_json::{Value, json};
 
+use crate::language::say;
+
 type Files = BTreeMap<PathBuf, Vec<u8>>;
 
 pub fn approve(approved: &Path, machine: &Machine) -> Result<String, String> {
     save(approved, &machine.dir, &machine.dir)?;
-    Ok(format!(
+    Ok(say!(
         "Approved: {} in {}. If any of its files changes, it needs your approval again.\n{}",
+        "Aprovado: {} em {}. Se algum arquivo dele mudar, ele precisa da sua aprovação de novo.\n{}",
+        "Aprobado: {} en {}. Si cambia alguno de sus archivos, necesita tu aprobación de nuevo.\n{}";
         machine.name,
         machine.dir.display(),
         describe(machine)
@@ -33,7 +36,13 @@ pub fn save(approved: &Path, folder: &Path, from: &Path) -> Result<(), String> {
         }
         copy_dir(from, &target)
     };
-    save().map_err(|e| format!("could not save the approval: {e}"))
+    save().map_err(|e| {
+        say!(
+            "could not save the approval: {e}",
+            "não deu para guardar a aprovação: {e}",
+            "no se pudo guardar la aprobación: {e}"
+        )
+    })
 }
 
 /// None when the user approved exactly the files in `copy`, which is what will run: a change made
@@ -44,12 +53,21 @@ pub fn refusal(approved: &Path, machine: &Machine, copy: &Path) -> Result<Option
         let same = saved.is_dir() && files(&saved)? == files(copy)?;
         Ok((saved, same))
     };
-    let (saved, same) = compare().map_err(|e| format!("could not check the approval: {e}"))?;
+    let (saved, same) = compare().map_err(|e| {
+        say!(
+            "could not check the approval: {e}",
+            "não deu para conferir a aprovação: {e}",
+            "no se pudo comprobar la aprobación: {e}"
+        )
+    })?;
     if same {
         return Ok(None);
     }
-    let text = format!(
+    // The mod recognises this text, in any language, by the folder in a line and the command at the end.
+    let text = say!(
         "The flow {name} comes from this project, and you have not approved its current files. Nothing ran.\nFolder: {}\n{}\nRead the folder. If you trust it: /flow approve {name}",
+        "O fluxo {name} vem deste projeto, e você não aprovou os arquivos atuais dele. Nada rodou.\nPasta: {}\n{}\nLeia a pasta. Se confiar nela: /flow approve {name}",
+        "El flujo {name} viene de este proyecto, y no has aprobado sus archivos actuales. No se ejecutó nada.\nCarpeta: {}\n{}\nLee la carpeta. Si confías en ella: /flow approve {name}";
         machine.dir.display(),
         describe(machine),
         name = machine.name,
@@ -73,11 +91,12 @@ fn describe(machine: &Machine) -> String {
         .map(|p| p.display().to_string())
         .collect();
     if !python.is_empty() {
-        let _ = write!(
-            text,
+        text.push_str(&say!(
             "\nPython that runs without asking for permission: {}",
+            "\nPython que roda sem pedir permissão: {}",
+            "\nPython que se ejecuta sin pedir permiso: {}";
             python.join(", ")
-        );
+        ));
     }
     text
 }
