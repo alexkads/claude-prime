@@ -1,6 +1,6 @@
 """Runs a gate: the command that says whether the work is done.
 
-stdin:  {"command", "cwd", "timeout", "previous"}  (previous: the fingerprint of the last run, or null)
+stdin:  {"command", "cwd", "timeout", "previous", "language"}  (previous: the fingerprint of the last run, or null)
 stdout: {"passed", "code", "output", "fingerprint", "skipped"}
 
 If the workspace has not changed since the previous run, the command does not run again
@@ -10,9 +10,11 @@ import json
 import os
 import sys
 
+from messages import say
+
 if os.name == "nt":
     print(json.dumps({"skipped": False, "passed": False, "code": None, "fingerprint": None,
-                      "output": "prime works on macOS and Linux, not on Windows."}))
+                      "output": say(json.load(sys.stdin), "windows")}))
     sys.exit()
 
 import hashlib
@@ -53,7 +55,7 @@ def fingerprint(cwd):
         return None
 
 
-def run(command, cwd, timeout):
+def run(command, cwd, timeout, stopped):
     process = subprocess.Popen(["/bin/bash", "-c", command], cwd=cwd, start_new_session=True,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
@@ -70,7 +72,7 @@ def run(command, cwd, timeout):
     except subprocess.TimeoutExpired:
         kill()
         output, _ = process.communicate()
-        return None, output + ("\n[stopped: ran past %g s]" % timeout).encode()
+        return None, output + ("\n" + stopped).encode()
 
 
 def main():
@@ -79,10 +81,11 @@ def main():
     if before and before == request.get("previous"):
         json.dump({"skipped": True, "fingerprint": before}, sys.stdout)
         return
-    code, output = run(request["command"], request["cwd"], request["timeout"])
+    code, output = run(request["command"], request["cwd"], request["timeout"],
+                       say(request, "gate_stopped", seconds=request["timeout"]))
     text = output.decode("utf-8", "replace").strip()
     if len(text) > MAX_OUTPUT:
-        text = "[start cut]\n" + text[-MAX_OUTPUT:]
+        text = say(request, "start_cut") + "\n" + text[-MAX_OUTPUT:]
     json.dump({"skipped": False, "passed": code == 0, "code": code, "output": text,
                "fingerprint": fingerprint(request["cwd"])}, sys.stdout, ensure_ascii=False)
 

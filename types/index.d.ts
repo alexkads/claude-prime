@@ -87,6 +87,8 @@ export type Approval = {
   hidden: string[]
   /** What came of the buttons; empty while they wait. */
   answer: string
+  /** The user pressed the button that approves. */
+  approved: boolean
 }
 
 declare module 'claude-code' {

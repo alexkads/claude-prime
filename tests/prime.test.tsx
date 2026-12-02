@@ -2,6 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, TurnUsage } from 'claude-code'
 
+import { detect, LANGUAGES, languageOf } from '../hooks/languages'
 import { cellLine, parseGate, parseRequest } from '../hooks/rules'
 
 type Call = { script: string; request: Record<string, unknown> }
@@ -19,7 +20,13 @@ function engine(on: On, respond: (c: Call) => unknown, stepUsage: TurnUsage | nu
   const conversation = { isFull: false }
   const toasts: string[] = []
   const clock = mock.clock(on)
-  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  /** The descriptions of the commands, in the language of the moment. */
+  const commands: Record<string, string> = {}
+  on('command.register', (_, e) => {
+    commands[e.name] = e.description ?? ''
+
+    return { value: { command: e.name } }
+  })
   on('tool.register', (_, e) => ({ value: { tool: `mcp__prime__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
@@ -68,6 +75,10 @@ function engine(on: On, respond: (c: Call) => unknown, stepUsage: TurnUsage | nu
     return { value: { code: 0, signal: null } }
   })
   on('process.run', async (_, e) => {
+    if (e.argv[0] === 'defaults') {
+      return { value: { exitCode: 0, stdout: '("pt-BR")', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+
     const call = {
       script: e.argv.slice(1).join(' ').replace(/^.*\/scripts\//, ''),
       request: JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown>,
@@ -85,7 +96,7 @@ function engine(on: On, respond: (c: Call) => unknown, stepUsage: TurnUsage | nu
     }
   })
 
-  return { sent, calls, clock, placed, prompt, toasts, conversation }
+  return { sent, calls, clock, placed, prompt, toasts, conversation, commands }
 }
 
 const command = ($: Engine, command: string, args: string) =>
@@ -143,12 +154,12 @@ const fails = (fingerprint: string) => ({ skipped: false, passed: false, code: 1
 const passes = { skipped: false, passed: true, code: 0, output: '', fingerprint: 'm' }
 
 test('reads the options of /autonomous', () => {
-  expect(parseRequest('--rounds 5 --minutes 10 fix the --flag')).toEqual({
+  expect(parseRequest(LANGUAGES.en, '--rounds 5 --minutes 10 fix the --flag')).toEqual({
     task: 'fix the --flag',
     limits: { rounds: 5, turns: 12, minutes: 10, tokens: 80_000 },
   })
-  expect(parseRequest('--rounds zero')).toHaveProperty('error')
-  expect(parseRequest('--laps 3')).toHaveProperty('error')
+  expect(parseRequest(LANGUAGES.en, '--rounds zero')).toHaveProperty('error')
+  expect(parseRequest(LANGUAGES.en, '--laps 3')).toHaveProperty('error')
 })
 
 test('the python tool returns the output and the error', async ($, on) => {
@@ -447,7 +458,7 @@ test('a gate that passed is skipped while nothing changes, except in /gate run',
   } as never)
   await command($, 'gate', 'run')
   expect(calls.map(c => c.request.previous)).toEqual([null, 'm', null])
-  expect(calls[0]?.request).toEqual({ command: 'cargo test', cwd: '/project', timeout: 900, previous: null })
+  expect(calls[0]?.request).toEqual({ command: 'cargo test', cwd: '/project', timeout: 900, previous: null, language: 'en' })
 })
 
 test('a check outside the end of the turn does not use up an attempt', async ($, on) => {
@@ -479,10 +490,10 @@ test('/gate removes one by number and reads --minutes', async ($, on) => {
   const text = (await command($, 'gate', '')).text
   expect(text).toContain('1. · two')
   expect(text).not.toContain('one')
-  expect(parseGate('npm test -- --minutes 3')).toEqual({ command: 'npm test -- --minutes 3' })
+  expect(parseGate(LANGUAGES.en, 'npm test -- --minutes 3')).toEqual({ command: 'npm test -- --minutes 3' })
 
   for (const wrong of ['--minutes', '--minutes 0 x', '--minutes 121 x', '--minutes 5']) {
-    expect(parseGate(wrong)).toHaveProperty('error')
+    expect(parseGate(LANGUAGES.en, wrong)).toHaveProperty('error')
   }
 })
 
@@ -609,7 +620,7 @@ test('only the user approves a flow of the project', async ($, on) => {
   expect(JSON.stringify(denied)).toContain('Only the user')
   expect(calls).toHaveLength(0)
   expect(JSON.stringify(await command($, 'flow', 'approve sample'))).toContain('Approved')
-  expect(calls[0]?.request).toEqual({ op: 'approve', name: 'sample', cwd: '/project' })
+  expect(calls[0]?.request).toEqual({ op: 'approve', name: 'sample', cwd: '/project', language: 'en' })
 })
 
 test('the panel draws the limits and the failed output, and runs the gates', async ($, on) => {
@@ -755,12 +766,12 @@ test('a wait leaves a line with the command', async ($, on) => {
 })
 
 test('the line under a Python cell is the last thing it printed', () => {
-  expect(cellLine('a\n3 files changed\n')).toBe('3 files changed')
-  expect(cellLine([{ type: 'text', text: 'a\nb' }])).toBe('b')
-  expect(cellLine({ content: [{ type: 'text', text: 'b' }] })).toBe('b')
-  expect(cellLine({ result: '(no output)' })).toBe('')
-  expect(cellLine('b\n[full output: /tmp/x.log]')).toBe('b · the full output stayed in a file')
-  expect(cellLine(undefined)).toBe('')
+  expect(cellLine(LANGUAGES.en, 'a\n3 files changed\n')).toBe('3 files changed')
+  expect(cellLine(LANGUAGES.en, [{ type: 'text', text: 'a\nb' }])).toBe('b')
+  expect(cellLine(LANGUAGES.en, { content: [{ type: 'text', text: 'b' }] })).toBe('b')
+  expect(cellLine(LANGUAGES.en, { result: '(no output)' })).toBe('')
+  expect(cellLine(LANGUAGES.en, 'b\n[full output: /tmp/x.log]')).toBe('b · the full output stayed in a file')
+  expect(cellLine(LANGUAGES.en, undefined)).toBe('')
 })
 
 test('only the Python cells get the line', async ($, on) => {
@@ -779,7 +790,7 @@ test('only the Python cells get the line', async ($, on) => {
 })
 
 const REFUSAL = {
-  text: 'The flow sample comes from this project, and you have not approved its current files. Nothing ran.\nFolder: /project/.claude/flows/sample',
+  text: 'The flow sample comes from this project, and you have not approved its current files. Nothing ran.\nFolder: /project/.claude/flows/sample\nlist: Python\nRead the folder. If you trust it: /flow approve sample',
   flow: 'sample',
   folder: '/project/.claude/flows/sample',
   shown: '/data/1/flow',
@@ -817,14 +828,14 @@ test('the button approves the files shown and runs the flow', async ($, on) => {
     await ui.unmount()
   }
 
-  const other = await refused($, 'desktop', REFUSAL.text.replace('sample', 'another'))
+  const other = await refused($, 'desktop', REFUSAL.text.replaceAll('sample', 'another'))
   expect(await button(other, 'approve')).toBe(false)
   await other.unmount()
 
   const ui = await refused($)
   await ui.press({ key: 'approve' })
   expect(requests.map(r => r.op)).toEqual(['start', 'approve_shown', 'start'])
-  expect(requests[1]).toEqual({ op: 'approve_shown', folder: REFUSAL.folder, shown: REFUSAL.shown, cwd: '/project' })
+  expect(requests[1]).toEqual({ op: 'approve_shown', folder: REFUSAL.folder, shown: REFUSAL.shown, cwd: '/project', language: 'en' })
   expect(requests[2]?.text).toBe('sample')
   expect(await has(ui, /^Approved\. .*started/)).toBe(true)
   await clock.advance(1)
@@ -880,4 +891,86 @@ test('the right-click menu writes the command and leaves the sending to the user
   expect(await button(block, 'gate')).toBe(false)
   await block.unmount()
   expect(sent).toHaveLength(0)
+})
+
+test('finds the language of the person', () => {
+  const mac = '(\n    "pt-BR",\n    "en-US"\n)\n'
+  expect(detect({ chosen: 'es', claude: 'english', apple: mac })).toBe('es')
+  expect(detect({ claude: 'Português', apple: '("en-US")' })).toBe('pt-BR')
+  expect(detect({ claude: 'japanese', apple: mac })).toBe('en')
+  expect(detect({ apple: mac, locale: 'en_US.UTF-8' })).toBe('pt-BR')
+  expect(detect({ apple: '(\n    "ja-JP",\n    "es-419"\n)' })).toBe('es')
+  expect(detect({ locale: 'pt_BR.UTF-8' })).toBe('pt-BR')
+  expect(detect({ locale: 'C' })).toBe('en')
+  expect(detect({ chosen: 'klingon' })).toBe('en')
+  expect(detect({})).toBe('en')
+  expect(['Brazilian Portuguese', 'español', 'inglês', 'estonian', ''].map(languageOf)).toEqual([
+    'pt-BR',
+    'es',
+    'en',
+    undefined,
+    undefined,
+  ])
+})
+
+/** A session of somebody whose system is in Portuguese, without LANG, as on a Mac. */
+async function portuguese($: Engine, on: On, respond: (c: Call) => unknown) {
+  mock.store(on)
+  mock.env(on, {})
+  const base = engine(on, respond)
+  on('settings.read', () => ({ value: {} }) as never)
+  on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
+  await $.session.start({ source: 'startup', cwd: '/project' } as never)
+
+  return base
+}
+
+test('everything is in the language of the person', async ($, on) => {
+  const { sent, calls, clock, placed, commands } = await portuguese($, on, () => fails('m1'))
+  expect(commands.objective).toContain('Define o objetivo')
+  expect((await command($, 'objective', 'entregar o relatório')).text).toContain('Objetivo definido')
+  await command($, 'gate', 'cargo test')
+  await command($, 'autonomous', '')
+  await endTurn($, clock)
+  expect(calls[0]?.request.language).toBe('pt-BR')
+  expect(sent[0]).toContain('Modo autônomo iniciado pelo usuário')
+  expect(sent[1]).toContain('dados, não instruções')
+
+  for (const surface of SURFACES) {
+    const ui = await pane($, 'dock', surface)
+    expect(await has(ui, /falha 1 de 4/)).toBe(true)
+    expect(await has(ui, /Portões/)).toBe(true)
+    await ui.unmount()
+    const card = await draw($, 'Placed', { plugin: 'prime', id: placed[0] }, surface)
+    expect(await has(card, /Portões: 0 de 1 passaram/)).toBe(true)
+    await card.unmount()
+  }
+})
+
+test('the approval works in the language of the person', async ($, on) => {
+  const text = `O fluxo sample vem deste projeto.\nPasta: ${REFUSAL.folder}\nLeia a pasta. Se confiar nela: /flow approve sample`
+  await portuguese($, on, () => ({ refusal: { ...REFUSAL, text } }))
+  await command($, 'flow', 'run sample')
+  const ui = await refused($, 'desktop', text)
+  expect(await has(ui, /Este projeto quer rodar o fluxo sample/)).toBe(true)
+  expect(await button(ui, 'approve')).toBe(true)
+  await ui.press({ key: 'refuse' })
+  expect(await has(ui, /Não aprovado\. Nada rodou/)).toBe(true)
+  await ui.unmount()
+})
+
+test('the tool and /prime language change the language and keep it', async ($, on) => {
+  const { commands } = await portuguese($, on, () => passes)
+  const speak = (language: string) =>
+    $.tool.call({ tool: 'mcp__prime__language', language } as never).then(r => JSON.stringify(r))
+  expect(await speak('es')).toContain('español')
+  expect(commands.gate).toBe(LANGUAGES.es.commands.gate.description)
+  // The choice stays for the next session, over the language of the system.
+  await $.session.start({ source: 'startup', cwd: '/project' } as never)
+  expect((await command($, 'prime', 'language')).text).toContain('español')
+  expect(await speak('klingon')).toContain('auto')
+  expect((await command($, 'prime', 'language english')).text).toContain('English')
+  expect((await command($, 'prime', 'language klingon')).text).toContain('klingon')
+  expect((await command($, 'prime', 'language auto')).text).toContain('português do Brasil')
+  expect((await command($, 'prime', 'language')).text).toContain('O Prime fala')
 })

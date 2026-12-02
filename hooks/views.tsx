@@ -2,8 +2,9 @@
 
 import type { ElementTable, RenderElement } from 'claude-code'
 
+import type { Messages } from './languages'
 import type { Approval, Autonomous, CardBody, Flow, Gate, Objective } from '../types'
-import { RETRIES, flowTitle, isActive, mark, plural, progress, steps, tightest, usage } from './rules'
+import { RETRIES, flowTitle, isActive, mark, progress, steps, tightest, usage } from './rules'
 
 const BRAND = '#8b5cf6'
 
@@ -52,29 +53,30 @@ function limitBar({ Box, Text }: Ui, limit: { name: string; used: number; text: 
 }
 
 /** The small form of the pane: what reads at a glance, and nothing to click. */
-export function widget(ui: Ui, { objective, gates, autonomous: a, flow, now }: Status): RenderElement {
+export function widget(m: Messages, ui: Ui, { objective, gates, autonomous: a, flow, now }: Status): RenderElement {
   const { Box, Text } = ui
   const isOn = a !== null && a.phase !== 'stopped'
   const passed = gates.filter(g => g.passed === true).length
   const line = [
-    isOn && `round ${a.rounds} of ${a.limits.rounds}`,
-    gates.length > 0 && `gates ${passed} of ${gates.length}`,
-    isActive(flow) && `flow ${flow.view.status}`,
+    isOn && m.widget.round(a.rounds, a.limits.rounds),
+    gates.length > 0 && m.widget.gates(passed, gates.length),
+    isActive(flow) && m.widget.flow(flow.view.status),
   ].filter(Boolean)
 
   return (
     <Box flexDirection="column">
       {brand(ui)}
       <Text wrap="truncate-end" dimColor={!objective}>
-        {objective ? `${objective.status === 'completed' ? '✓ ' : ''}${objective.text.replace(/\s+/g, ' ')}` : 'No objective'}
+        {objective ? `${objective.status === 'completed' ? '✓ ' : ''}${objective.text.replace(/\s+/g, ' ')}` : m.objective.none}
       </Text>
       {line.length > 0 && <Text dimColor>{line.join(' · ')}</Text>}
-      {isOn && limitBar(ui, tightest(a, now))}
+      {isOn && limitBar(ui, tightest(m, a, now))}
     </Box>
   )
 }
 
 export function panel(
+  m: Messages,
   ui: Ui,
   { objective, gates, running, autonomous: a, flow, now }: Status,
   press: { runGates: Press; stop: Press; stopFlow: Press },
@@ -92,21 +94,21 @@ export function panel(
     <Box flexDirection="column" gap={1}>
       <Box flexDirection="column">
         <Text dimColor size="footnote">
-          {objective ? `Objective ${objective.status}` : 'Objective'}
+          {objective ? m.objective.titleWith(objective.status) : m.objective.title}
         </Text>
         {objective ? (
           <Text size="heading" weight="semibold">
             {objective.text}
           </Text>
         ) : (
-          <Text dimColor>None. Set one with /objective.</Text>
+          <Text dimColor>{m.objective.noneHint}</Text>
         )}
         {(objective?.evidence ?? []).map(x => proof(ui, x))}
       </Box>
 
       <Box flexDirection="column">
-        {header('Gates', gates.length > 0 && running === null && <Button key="run-gates" label="Run" onPress={press.runGates} />)}
-        {gates.length === 0 && <Text dimColor>None. Add one with /gate.</Text>}
+        {header(m.gates.title, gates.length > 0 && running === null && <Button key="run-gates" label={m.gates.run} onPress={press.runGates} />)}
+        {gates.length === 0 && <Text dimColor>{m.gates.noneHint}</Text>}
         {gates.map(g => {
           const sign = g.command === running ? '▶' : mark(g)
 
@@ -117,8 +119,8 @@ export function panel(
                 <Box flexGrow={1} flexShrink={1}>
                   <Text mono>{g.command}</Text>
                 </Box>
-                {g.command === running && <Text dimColor>running</Text>}
-                {g.command !== running && g.failures > 0 && <Text dimColor>{`failure ${g.failures} of ${RETRIES + 1}`}</Text>}
+                {g.command === running && <Text dimColor>{m.gates.running}</Text>}
+                {g.command !== running && g.failures > 0 && <Text dimColor>{m.gates.failure(g.failures, RETRIES + 1)}</Text>}
               </Box>
               {g.passed === false && g.output !== '' && <Code source={plain(g.output)} />}
             </Box>
@@ -127,24 +129,24 @@ export function panel(
       </Box>
 
       <Box flexDirection="column">
-        {header('Autonomous mode', isOn && <Button key="stop" label="Stop" onPress={press.stop} />)}
-        <Text dimColor>{isOn ? a.phase : progress(a)}</Text>
-        {a && usage(a, now).map(limit => isOn && limitBar(ui, limit))}
+        {header(m.autonomous.title, isOn && <Button key="stop" label={m.autonomous.stop} onPress={press.stop} />)}
+        <Text dimColor>{isOn ? m.autonomous.phase[a.phase] : progress(m, a)}</Text>
+        {a && usage(m, a, now).map(limit => isOn && limitBar(ui, limit))}
       </Box>
 
       <Box flexDirection="column">
-        {header('Flow', isActive(flow) && <Button key="stop-flow" label="Stop the flow" onPress={press.stopFlow} />)}
-        <Text dimColor={!isActive(flow)}>{flow ? flowTitle(flow.view) : 'None. List them with /flow.'}</Text>
+        {header(m.flow.title, isActive(flow) && <Button key="stop-flow" label={m.flow.stop} onPress={press.stopFlow} />)}
+        <Text dimColor={!isActive(flow)}>{flow ? flowTitle(m, flow.view) : m.flow.noneHint}</Text>
         {isActive(flow) && (
           <Progress
             label={flow.view.flow}
             value={flow.view.steps.filter(s => s.progress === 'done').length}
             max={flow.view.steps.length}
-            valueText={`${flow.view.steps.filter(s => s.progress === 'done').length} of ${plural(flow.view.steps.length, 'step')}`}
+            valueText={m.flow.steps(flow.view.steps.filter(s => s.progress === 'done').length, flow.view.steps.length)}
             color={BRAND}
           />
         )}
-        {(flow ? steps(flow.view) : []).map(line => (
+        {(flow ? steps(m, flow.view) : []).map(line => (
           <Text>{line}</Text>
         ))}
       </Box>
@@ -167,14 +169,14 @@ function proof({ Box, Text }: Ui, x: { requirement: string; proof: string }): Re
 }
 
 /** A row of the mod in the conversation. */
-export function card(ui: Ui, body: CardBody): RenderElement {
+export function card(m: Messages, ui: Ui, body: CardBody): RenderElement {
   const { Box, Text } = ui
 
   if (body.kind === 'waiting') {
     return (
       <Box flexDirection="row" gap={1}>
         {brand(ui)}
-        <Text>Waiting for</Text>
+        <Text>{m.card.waitingFor}</Text>
         <Box flexShrink={1}>
           <Text mono wrap="truncate-end">
             {body.what.replace(/\s+/g, ' ')}
@@ -190,7 +192,7 @@ export function card(ui: Ui, body: CardBody): RenderElement {
       <Box flexDirection="column" gap={1} borderStyle="round" borderColor={BRAND} paddingX={2}>
         <Box flexDirection="row" gap={1}>
           {brand(ui)}
-          <Text>Objective closed</Text>
+          <Text>{m.objective.closed}</Text>
         </Box>
         <Text size="heading" weight="semibold">
           {body.objective}
@@ -211,9 +213,9 @@ export function card(ui: Ui, body: CardBody): RenderElement {
       <Box flexDirection="row" gap={1}>
         {brand(ui)}
         <Box flexGrow={1}>
-          <Text>{`Gates: ${passed} of ${body.gates.length} passed`}</Text>
+          <Text>{m.card.gates(passed, body.gates.length)}</Text>
         </Box>
-        <Text dimColor>{body.round === 0 ? 'first check' : `round ${body.round} of ${body.rounds}`}</Text>
+        <Text dimColor>{body.round === 0 ? m.card.firstCheck : m.card.round(body.round, body.rounds)}</Text>
       </Box>
       {body.gates.map(g => (
         <Box flexDirection="row" gap={1}>
@@ -223,7 +225,7 @@ export function card(ui: Ui, body: CardBody): RenderElement {
           </Text>
           <Box flexShrink={1}>
             <Text dimColor wrap="truncate-end">
-              {g.result === 'not run' ? 'did not run' : plain(g.detail)}
+              {g.result === 'not run' ? m.card.didNotRun : plain(g.detail)}
             </Text>
           </Box>
         </Box>
@@ -257,7 +259,7 @@ export function underPython(ui: Ui, row: RenderElement, line: string): RenderEle
 const CHANGE_COLORS = { new: 'success', changed: 'warning', removed: 'error', same: 'inactive' } as const
 
 /** The request to approve a flow of the project, in the place of the output of /flow run. */
-export function approvalCard(ui: Ui, a: Approval, press: { approve: Press; refuse: Press }): RenderElement {
+export function approvalCard(m: Messages, ui: Ui, a: Approval, press: { approve: Press; refuse: Press }): RenderElement {
   const { Box, Button, Code, Text } = ui
   const isNew = a.files.every(f => f.change === 'new')
   const hasPython = a.files.some(f => f.name.endsWith('.py'))
@@ -266,21 +268,19 @@ export function approvalCard(ui: Ui, a: Approval, press: { approve: Press; refus
     <Box flexDirection="column" gap={1} borderStyle="round" paddingX={2}>
       {brand(ui)}
       <Box flexDirection="column">
-        <Text size="heading" weight="semibold">{`This project wants to run the flow ${a.flow}`}</Text>
+        <Text size="heading" weight="semibold">{m.approval.title(a.flow)}</Text>
         <Text>
-          {isNew
-            ? 'It came with the project, and you have not approved it yet. Nothing ran.'
-            : 'It changed since you approved it. Nothing ran.'}
+          {isNew ? m.approval.isNew : m.approval.isChanged}
         </Text>
         {a.request !== a.flow && <Text mono>{`/flow run ${a.request}`}</Text>}
-        {hasPython && <Text color="warning">Its Python runs on your computer without asking for permission.</Text>}
+        {hasPython && <Text color="warning">{m.approval.python}</Text>}
         <Text dimColor size="footnote">
           {a.folder}
         </Text>
       </Box>
 
       <Box flexDirection="column">
-        <Text weight="semibold">Steps</Text>
+        <Text weight="semibold">{m.approval.steps}</Text>
         {a.steps.map(s => (
           <Box flexDirection="row" gap={1}>
             <Text weight="medium">{s.id}</Text>
@@ -293,12 +293,12 @@ export function approvalCard(ui: Ui, a: Approval, press: { approve: Press; refus
       </Box>
 
       <Box flexDirection="column">
-        <Text weight="semibold">Files</Text>
+        <Text weight="semibold">{m.approval.files}</Text>
         {a.files.map(f => (
           <Box flexDirection="column">
             <Box flexDirection="row" gap={1}>
               <Text mono>{f.name}</Text>
-              <Text color={CHANGE_COLORS[f.change]}>{f.change}</Text>
+              <Text color={CHANGE_COLORS[f.change]}>{m.flow.change[f.change]}</Text>
             </Box>
             {f.diff !== '' && <Code source={f.diff} format="diff" path={f.name} />}
           </Box>
@@ -307,14 +307,14 @@ export function approvalCard(ui: Ui, a: Approval, press: { approve: Press; refus
 
       {a.hidden.length > 0 && (
         <Text color="warning">
-          {`This card cannot show: ${a.hidden.join(', ')}. Read the folder and, if you trust it, use /flow approve ${a.flow}.`}
+          {m.approval.hidden(a.hidden.join(', '), a.flow)}
         </Text>
       )}
       {a.answer !== '' && <Text>{a.answer}</Text>}
       {a.answer === '' && (
         <Box flexDirection="row" gap={1}>
-          {a.hidden.length === 0 && <Button key="approve" variant="primary" label="Approve these files and run" onPress={press.approve} />}
-          <Button key="refuse" variant="secondary" label="Not now" onPress={press.refuse} />
+          {a.hidden.length === 0 && <Button key="approve" variant="primary" label={m.approval.approve} onPress={press.approve} />}
+          <Button key="refuse" variant="secondary" label={m.approval.refuse} onPress={press.refuse} />
         </Box>
       )}
     </Box>

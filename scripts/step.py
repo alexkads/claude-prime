@@ -34,6 +34,8 @@ def main():
     if sys.argv[1:] == ["function"]:
         function(request)
         return
+    from messages import say  # not at the top: a step can have its own messages.py
+
     # Files, not pipes: a process the function left behind would keep the pipe open.
     with tempfile.TemporaryFile("w+") as output, tempfile.TemporaryFile("w+", errors="replace") as errors:
         process = subprocess.Popen(
@@ -62,9 +64,9 @@ def main():
         errors.seek(0)
         result = output.read()
         if timed_out:
-            result = json.dumps({"error": f"ran past {request['timeout']:g} s", "timed_out": True})
+            result = json.dumps({"error": say(request, "ran_past", seconds=request["timeout"]), "timed_out": True})
         elif not result:
-            result = json.dumps({"error": f"exited with {process.returncode}: {errors.read()[-1500:]}"})
+            result = json.dumps({"error": say(request, "exited", code=process.returncode, error=errors.read()[-1500:])})
         print(result)
 
 

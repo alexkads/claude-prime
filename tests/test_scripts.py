@@ -1,6 +1,7 @@
 """Tests the REPL, the gates and the steps with real processes: python3 tests/test_scripts.py"""
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -306,10 +307,37 @@ class Windows(unittest.TestCase):
             path = os.path.join(SCRIPTS, script)
             # fcntl does not exist on Windows: importing it has to fail here too.
             code = ("import os, runpy, sys; os.name = 'nt'; sys.modules['fcntl'] = None; "
-                    "runpy.run_path(%r, run_name='__main__')" % path)
+                    "sys.path.insert(0, os.path.dirname(%r)); runpy.run_path(%r, run_name='__main__')" % (path, path))
             r = subprocess.run([sys.executable, "-c", code], input="{}", stdout=subprocess.PIPE,
                                universal_newlines=True, check=True, timeout=20)
             self.assertIn("macOS and Linux", json.loads(r.stdout)[key])
+
+
+class Languages(unittest.TestCase):
+    def test_a_gate_speaks_the_language_of_the_request(self):
+        for language, said in (("pt-BR", "parado: passou de 1 s"), ("es", "detenido: pasó de 1 s"),
+                               ("xx", "stopped: ran past 1 s")):
+            r = call("gate.py", command="sleep 9", cwd=tempfile.gettempdir(), timeout=1, previous=None,
+                     language=language)
+            self.assertIn(said, r["output"])
+
+    def test_a_step_can_have_its_own_messages_module(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "messages.py"), "w") as f:
+                f.write("def f(inputs):\n    return {'mine': True}\n")
+            r = call("step.py", file=os.path.join(folder, "messages.py"), function="f", inputs={}, cwd=folder,
+                     timeout=20, pid=os.path.join(folder, "pid"), language="pt-BR")
+        self.assertEqual(r, {"values": {"mine": True}})
+
+    def test_every_text_has_the_three_languages_and_the_same_values(self):
+        sys.path.insert(0, SCRIPTS)
+        self.addCleanup(sys.path.remove, SCRIPTS)
+        from messages import MESSAGES
+
+        for key, texts in MESSAGES.items():
+            self.assertEqual(list(texts), ["en", "pt-BR", "es"], key)
+            values = {tuple(sorted(re.findall(r"{.*?}", text))) for text in texts.values()}
+            self.assertEqual(len(values), 1, key)
 
 
 if __name__ == "__main__":

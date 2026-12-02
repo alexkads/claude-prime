@@ -1,6 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PromptOrigin, Register, Timer, TurnUsage } from 'claude-code'
 
+import { CHOICES, LANGUAGES, detect, languageOf } from './languages'
+import type { Choice, Messages } from './languages'
 import type { Approval, Autonomous, CardBody, Evidence, Gate, Notice, View } from '../types'
 import {
   GATE_MINUTES,
@@ -10,7 +12,6 @@ import {
   cellLine,
   clickedCommand,
   closedCard,
-  closingText,
   continueText,
   exhaustedLimit,
   flowTitle,
@@ -21,9 +22,7 @@ import {
   noticesText,
   parseGate,
   parseRequest,
-  plural,
   progress,
-  refineText,
   steps,
   summary,
 } from './rules'
@@ -45,7 +44,7 @@ const autonomous = atom({ plugin: 'prime', key: 'autonomous' } as const, null, {
 const flow = atom({ plugin: 'prime', key: 'flow' } as const, null, { shape: 'flow-1' })
 const running = atom({ plugin: 'prime', key: 'running' } as const, null, { shape: 'running-1' })
 const cards = atom({ plugin: 'prime', key: 'cards' } as const, [], { shape: 'cards-1' })
-const approval = atom({ plugin: 'prime', key: 'approval' } as const, null, { shape: 'approval-1' })
+const approval = atom({ plugin: 'prime', key: 'approval' } as const, null, { shape: 'approval-2' })
 
 type ReplResponse = {
   output: string
@@ -91,6 +90,12 @@ let justClosed = false
 
 let cardsPlaced = 0
 
+/** What the person reads, in their language. */
+let m: Messages = LANGUAGES.en
+
+/** Where the choice of the person is kept for the next sessions. */
+const LANGUAGE_KEY = 'language'
+
 /** Runs one thing at a time, in the order they were asked for. */
 function inOrder(): <T>(work: () => Promise<T>) => Promise<T> {
   let last: Promise<unknown> = Promise.resolve()
@@ -118,7 +123,7 @@ async function python<T>($: EngineInterface, args: string[], request: unknown, s
   })
 
   if (r.exitCode !== 0) {
-    throw new Error(`${args[0]} exited with ${r.exitCode}: ${r.stderr.slice(-1500)}`)
+    throw new Error(m.exited(args[0] ?? '', r.exitCode, r.stderr.slice(-1500)))
   }
 
   return JSON.parse(r.stdout) as T
@@ -128,7 +133,7 @@ async function python<T>($: EngineInterface, args: string[], request: unknown, s
 async function runGate($: EngineInterface, request: Record<string, unknown>): Promise<GateResult> {
   const child = $.process.spawn({
     argv: ['python3', `${$.plugin.root}/scripts/gate.py`],
-    input: JSON.stringify(request),
+    input: JSON.stringify({ ...request, language: m.code }),
     env: await $.process.hookEnv(),
   })
   const text = { stdout: '', stderr: '' }
@@ -138,7 +143,7 @@ async function runGate($: EngineInterface, request: Record<string, unknown>): Pr
 
     if (piece.done) {
       if (piece.value.code !== 0) {
-        throw new Error(`gate.py exited with ${piece.value.code ?? piece.value.signal}: ${text.stderr.slice(-1500)}`)
+        throw new Error(m.exited('gate.py', piece.value.code ?? piece.value.signal, text.stderr.slice(-1500)))
       }
 
       return JSON.parse(text.stdout) as GateResult
@@ -184,7 +189,7 @@ async function watchProcesses($: EngineInterface): Promise<void> {
     pendingCommands = r.commands ?? []
 
     if (r.notices.length > 0) {
-      await $.prompt.submit({ text: noticesText(r.notices) })
+      await $.prompt.submit({ text: noticesText(m, r.notices) })
 
       return
     }
@@ -206,7 +211,7 @@ async function waitForBackground($: EngineInterface): Promise<boolean> {
   const now = await $.clock.now()
 
   // Rounds do not matter here: waiting does not use one.
-  if (!a || !(await isBackgroundBusy($)) || exhaustedLimit({ ...a, rounds: 0 }, now)) {
+  if (!a || !(await isBackgroundBusy($)) || exhaustedLimit(m, { ...a, rounds: 0 }, now)) {
     return false
   }
 
@@ -222,18 +227,18 @@ async function waitForBackground($: EngineInterface): Promise<boolean> {
   waitLimit?.cancel()
   const limit = isFlow ? left : Math.min(left, BACKGROUND_WAIT)
   waitLimit = $.clock.after(limit, () => goOn($))
-  $.ui.status('prime: waiting for the background work')
+  $.ui.status(m.autonomous.statusWaiting)
   // It may have ended while this was being set up, before there was anything to wake.
   await backgroundEnded($)
 
   if (waitLimit) {
-    const what = [isFlow && `the flow ${f.view.flow}`, ...pendingCommands, ...backgroundTasks].filter(Boolean).join(', ')
+    const what = [isFlow && m.card.theFlow(f.view.flow), ...pendingCommands, ...backgroundTasks].filter(Boolean).join(', ')
     // Only a command of the REPL is sure to spend nothing: the others may be subagents.
     const isFree = !isFlow && backgroundTasks.length === 0
     await place($, {
       kind: 'waiting',
-      what: what || 'the background work',
-      detail: `up to ${plural(Math.max(1, Math.round(limit / 60_000)), 'minute')}${isFree ? ', no tokens spent' : ''}`,
+      what: what || m.card.theBackground,
+      detail: m.card.upTo(Math.max(1, Math.round(limit / 60_000)), isFree),
     })
   }
 
@@ -256,7 +261,7 @@ async function placeClosed($: EngineInterface, a: Autonomous | null): Promise<vo
   const o = await read($, objective)
 
   if (justClosed && o?.status === 'completed') {
-    await place($, closedCard(o, await read($, gates), a, await $.clock.now()))
+    await place($, closedCard(m, o, await read($, gates), a, await $.clock.now()))
   }
 
   justClosed = false
@@ -338,18 +343,18 @@ async function runGatesNow($: EngineInterface): Promise<void> {
 
   try {
     const failed = await checkGates($, { again: true })
-    $.ui.toast(failed ? `The gate failed: ${failed.command}` : 'Every gate passed.')
+    $.ui.toast(failed ? m.gates.failed(failed.command) : m.gates.everyPassed)
   } catch (error) {
-    $.ui.toast(`The gate did not run. ${messageOf(error)}`)
+    $.ui.toast(m.gates.didNotRun(messageOf(error)))
   }
 }
 
 /** Puts a command in the prompt for the user to send, and never over something they were writing. */
 async function fillPrompt($: EngineInterface, text: string): Promise<void> {
   if ((await $.prompt.read()).text.trim() !== '') {
-    $.ui.toast('The prompt has text. Send it or clear it, and try again.')
+    $.ui.toast(m.menu.promptHasText)
   } else if (!(await $.prompt.fill({ text })).isFilled) {
-    $.ui.toast(`Could not write in the prompt. Type: ${text}`)
+    $.ui.toast(m.menu.cannotWrite(text))
   }
 }
 
@@ -366,7 +371,7 @@ async function stop($: EngineInterface, reason: string): Promise<boolean> {
     redraw?.cancel()
     redraw = undefined
     $.ui.status(undefined)
-    $.ui.toast(`Autonomous mode stopped: ${reason}`)
+    $.ui.toast(m.autonomous.stoppedBecause(reason))
   }
 
   return wasOn
@@ -377,7 +382,7 @@ async function send($: EngineInterface, text: string): Promise<void> {
   const r = await $.prompt.submit({ text })
 
   if (r.drop !== undefined) {
-    await stop($, `the message was not accepted: ${r.drop}`)
+    await stop($, m.reasons.notAccepted(r.drop))
 
     return
   }
@@ -400,7 +405,7 @@ async function afterTurn($: EngineInterface, turns: number, tokens: number): Pro
   }
 
   if ((await read($, objective))?.status === 'completed') {
-    await stop($, 'objective completed')
+    await stop($, m.reasons.objectiveCompleted)
 
     return
   }
@@ -425,7 +430,7 @@ async function advance($: EngineInterface): Promise<void> {
   }
 
   const list = await read($, gates)
-  $.ui.status('prime: checking the gates')
+  $.ui.status(m.autonomous.statusChecking)
   const failed = await checkGates($, { counts: true })
   const a = await read($, autonomous)
 
@@ -448,21 +453,21 @@ async function advance($: EngineInterface): Promise<void> {
   }
 
   if (list.length > 0 && !failed && currentObjective?.status !== 'active') {
-    await stop($, 'every gate passed')
-    await show('Autonomous mode ended.')
+    await stop($, m.reasons.everyGatePassed)
+    await show(m.card.ended)
 
     return
   }
 
   const exhausted =
     failed && failed.failures > RETRIES
-      ? `the gate "${failed.command}" failed ${failed.failures} times`
-      : exhaustedLimit(a, await $.clock.now())
+      ? m.reasons.gate(failed.command, failed.failures)
+      : exhaustedLimit(m, a, await $.clock.now())
 
   if (exhausted) {
     await stop($, exhausted)
-    await show(`Autonomous mode stopped: ${exhausted}.`)
-    await send($, closingText(exhausted))
+    await show(m.card.stopped(exhausted))
+    await send($, m.prompt.closing(exhausted))
 
     return
   }
@@ -474,9 +479,9 @@ async function advance($: EngineInterface): Promise<void> {
     return
   }
 
-  $.ui.status(`prime: round ${upcoming.rounds} of ${upcoming.limits.rounds}`)
-  await show(failed ? 'The error went back to Claude.' : 'The objective is still open: Claude goes on.')
-  await send($, continueText(currentObjective, failed, upcoming, hasPending || backgroundTasks.length > 0))
+  $.ui.status(m.autonomous.statusRound(upcoming.rounds, upcoming.limits.rounds))
+  await show(failed ? m.card.errorWentBack : m.card.goesOn)
+  await send($, continueText(m, currentObjective, failed, upcoming, hasPending || backgroundTasks.length > 0))
 }
 
 type Action =
@@ -498,7 +503,7 @@ type StepResult = {
 let deadline: Timer | undefined
 
 async function program<T>($: EngineInterface, request: Record<string, unknown>): Promise<T> {
-  const r = await python<T & { error?: string }>($, ['flow.py'], request, 600)
+  const r = await python<T & { error?: string }>($, ['flow.py'], { ...request, language: m.code }, 600)
 
   if (r.error !== undefined) {
     throw new Error(r.error)
@@ -543,8 +548,8 @@ async function apply($: EngineInterface, run: string, r: StepResult): Promise<vo
   if (r.notice) {
     const a = await read($, approval)
     // Claude read the refusal, but not the button: without this it would doubt that the flow could run.
-    const isApproved = a?.flow === r.view.flow && a.answer.startsWith('Approv')
-    const notice = isApproved ? `${r.notice}\n\nThe user approved this flow with the button, after the refusal above.` : r.notice
+    const isApproved = a?.flow === r.view.flow && a.approved
+    const notice = isApproved ? `${r.notice}\n\n${m.prompt.approvedFlow}` : r.notice
     // In a timer, so as not to hold the queue or the calling command.
     $.clock.after(0, () => detach($, $.prompt.submit({ text: notice })))
   } else if (r.view.status !== 'running') {
@@ -555,7 +560,7 @@ async function apply($: EngineInterface, run: string, r: StepResult): Promise<vo
 async function startAgent($: EngineInterface, run: string, action: Action & { type: 'agent' }): Promise<void> {
   const { key } = action
   let agent: string | undefined
-  let error = 'Claude Code did not start the subagent'
+  let error = m.flow.notStarted
 
   try {
     const r = await $.agent.spawn({
@@ -582,7 +587,7 @@ async function startAgent($: EngineInterface, run: string, action: Action & { ty
 
 async function pythonStep($: EngineInterface, run: string, action: Action & { type: 'python' }): Promise<void> {
   const { key } = action
-  const r = await python<Record<string, unknown>>($, ['step.py'], action, action.timeout + 30).catch(error => ({
+  const r = await python<Record<string, unknown>>($, ['step.py'], { ...action, language: m.code }, action.timeout + 30).catch(error => ({
     error: messageOf(error),
   }))
   await notifyFlow($, run, { type: 'outcome', key, ...r })
@@ -606,17 +611,17 @@ async function runFlow($: EngineInterface, text: string): Promise<string> {
   const current = await read($, flow)
 
   if (isActive(current)) {
-    return `${flowTitle(current.view)}. Run /flow stop first.`
+    return m.flow.stopFirst(flowTitle(m, current.view))
   }
 
   const r = await program<
     | (StepResult & { refusal?: undefined; run: string; source: string })
-    | { refusal: Omit<Approval, 'request' | 'answer'> & { text: string } }
+    | { refusal: Omit<Approval, 'request' | 'answer' | 'approved'> & { text: string } }
   >($, { op: 'start', text, cwd: await $.session.cwd() })
 
   if (r.refusal) {
     const { text: refusal, ...shown } = r.refusal
-    await update($, approval, () => ({ ...shown, request: text, answer: '' }))
+    await update($, approval, () => ({ ...shown, request: text, answer: '', approved: false }))
 
     return refusal
   }
@@ -625,31 +630,37 @@ async function runFlow($: EngineInterface, text: string): Promise<string> {
   void $.ui.open({ id: PANE, title: 'Prime' })
   await apply($, r.run, r)
 
-  return `Flow ${r.view.flow} (${r.source}) started. The result arrives here. To stop it: /flow stop.`
+  return m.flow.started(r.view.flow, sourceName(r.source))
 }
 
 /** Writes what came of the approval that shows `shown`, if it still stands at `from`. */
-async function answerApproval($: EngineInterface, shown: string, from: string, answer: string): Promise<void> {
-  await update($, approval, a => (a?.shown === shown && a.answer === from ? { ...a, answer } : a))
+async function answerApproval(
+  $: EngineInterface,
+  shown: string,
+  from: string,
+  answer: string,
+  approved: boolean,
+): Promise<void> {
+  await update($, approval, a => (a?.shown === shown && a.answer === from ? { ...a, answer, approved } : a))
 }
 
 /** Approves exactly the files of the card and runs the flow. If they have changed since, it asks again. */
 async function approveShown($: EngineInterface, shown: string): Promise<void> {
   const a = await read($, approval)
-  const approving = 'Approving…'
+  const approving = m.approval.approving
 
   if (a?.shown !== shown || a.answer !== '' || a.hidden.length > 0) {
     return
   }
 
-  await answerApproval($, shown, '', approving)
+  await answerApproval($, shown, '', approving, true)
 
   try {
     await program($, { op: 'approve_shown', folder: a.folder, shown, cwd: await $.session.cwd() })
     const result = await enqueue(() => runFlow($, a.request))
-    await answerApproval($, shown, approving, `Approved. ${result}`)
+    await answerApproval($, shown, approving, m.approval.approved(result), true)
   } catch (error) {
-    await answerApproval($, shown, approving, messageOf(error))
+    await answerApproval($, shown, approving, messageOf(error), false)
   }
 }
 
@@ -661,9 +672,9 @@ async function listFlows($: EngineInterface): Promise<string> {
   const f = await read($, flow)
 
   return [
-    f && `${flowTitle(f.view)}\n${steps(f.view).join('\n')}\n`,
-    flows.length > 0 ? 'Flows:' : 'No flows. Create one in .claude/flows/<name>/machine.toml.',
-    ...flows.map(x => `- ${x.name} (${x.source}): ${x.description}`),
+    f && `${flowTitle(m, f.view)}\n${steps(m, f.view).join('\n')}\n`,
+    flows.length > 0 ? m.flow.list : m.flow.emptyList,
+    ...flows.map(x => `- ${x.name} (${sourceName(x.source)}): ${(x.source === 'prime' && m.flow.own[x.name]) || x.description}`),
     ...problems.map(p => `! ${p}`),
   ]
     .filter(Boolean)
@@ -675,8 +686,6 @@ function isFromUser(source: PromptOrigin): boolean {
   return source.kind === 'composer' || source.kind === 'bridge' || source.kind === 'sdk'
 }
 
-const USER_ONLY = { text: 'Only the user can run this command.' }
-
 /** Cache reads are left out, since they are repeated context. */
 function newTokens(usage: TurnUsage | undefined): number {
   return (usage?.input_tokens ?? 0) + (usage?.output_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0)
@@ -686,8 +695,62 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** Asks, in order of who knows best, which language the person reads. A sign that cannot be read is only missing. */
+async function detectLanguage($: EngineInterface): Promise<Messages> {
+  const chosen = await $.store.get(LANGUAGE_KEY).catch(() => undefined)
+  const claude = await $.settings.read({ key: 'language' }).catch(() => undefined)
+  // On a Mac, an app has no LANG: the language is in the system preferences.
+  const apple =
+    chosen || claude
+      ? ''
+      : await $.process
+          .run(['defaults', 'read', '-g', 'AppleLanguages'], { timeoutMs: 5000 })
+          .then(r => (r.exitCode === 0 ? r.stdout : ''))
+          .catch(() => '')
+  const locale = await (async () =>
+    (await $.env.get('LC_ALL')) || (await $.env.get('LC_MESSAGES')) || (await $.env.get('LANG')))().catch(() => undefined)
+
+  return LANGUAGES[detect({ chosen, claude, apple, locale })]
+}
+
+/** Keeps the choice for the next sessions and shows everything in the new language at once. */
+async function chooseLanguage($: EngineInterface, choice: Choice): Promise<string> {
+  if (choice === 'auto') {
+    await $.store.delete(LANGUAGE_KEY)
+  } else {
+    await $.store.set(LANGUAGE_KEY, choice)
+  }
+
+  m = await detectLanguage($)
+  await registerCommands($)
+  $.ui.invalidate('ui.render')
+
+  return choice === 'auto' ? m.language.auto(m.name) : m.language.set(m.name)
+}
+
+async function languageCommand($: EngineInterface, text: string): Promise<string> {
+  if (!text) {
+    return m.language.current(m.name, CHOICES.join(' | '))
+  }
+
+  const choice = text === 'auto' ? text : languageOf(text)
+
+  return choice ? chooseLanguage($, choice) : m.language.unknown(text, CHOICES.join(', '))
+}
+
+/** Again after a change of language: the one with the same name is replaced. */
+async function registerCommands($: EngineInterface): Promise<void> {
+  for (const name of ['flow', 'objective', 'gate', 'autonomous', 'refine', 'prime'] as const) {
+    await $.command.register({ name, ...m.commands[name], immediate: true })
+  }
+}
+
+function sourceName(source: string): string {
+  return m.flow.source[source] ?? source
+}
+
 async function showAll($: EngineInterface): Promise<string> {
-  return summary(await read($, objective), await read($, gates), await read($, autonomous))
+  return summary(m, await read($, objective), await read($, gates), await read($, autonomous))
 }
 
 export const register: Register = on => {
@@ -742,46 +805,25 @@ export const register: Register = on => {
       },
       isDeferred: false,
     })
-    await $.command.register({
-      name: 'flow',
-      description: 'Runs subagents in steps, with checked outputs',
-      argumentHint: '[run <name> [parameters] | check <name> | approve <name> | stop | resume]',
-      immediate: true,
+    await $.tool.register({
+      name: 'language',
+      description:
+        'Changes the language the Prime mod itself speaks (band, panel, cards, commands), now and in the next sessions. Call it when the user asks for it. auto follows Claude Code or the system.',
+      inputSchema: {
+        type: 'object',
+        properties: { language: { type: 'string', enum: [...CHOICES] } },
+        required: ['language'],
+      },
+      isDeferred: false,
     })
-    await $.command.register({
-      name: 'objective',
-      description: 'Sets the objective of the session, which only closes with proof',
-      argumentHint: '[text | pause | resume | clear]',
-      immediate: true,
-    })
-    await $.command.register({
-      name: 'gate',
-      description: 'Adds a command that says whether the work is done',
-      argumentHint: '[--minutes N] <command> | run | remove <number> | clear',
-      immediate: true,
-    })
-    await $.command.register({
-      name: 'autonomous',
-      description: 'Works without asking until the objective, the gates or a limit',
-      argumentHint: '[--rounds N] [--turns N] [--minutes N] [--tokens N] [task] | stop',
-      immediate: true,
-    })
-    await $.command.register({
-      name: 'refine',
-      description: 'Saves what the conversation taught, in small changes backed by evidence',
-      argumentHint: '[focus]',
-      immediate: true,
-    })
-    await $.command.register({
-      name: 'prime',
-      description: 'Opens the panel with the objective, gates, autonomous mode and flow',
-      argumentHint: '[reset]',
-      immediate: true,
-    })
+    m = await detectLanguage($)
+    await registerCommands($)
+    // The line above the prompt may already be on the screen, in English.
+    $.ui.invalidate('ui.render')
 
     await update($, running, () => null)
     // The subagents and steps from before no longer exist in this session.
-    detach($, stopFlow($, 'the session restarted'))
+    detach($, stopFlow($, m.reasons.sessionRestarted))
 
     return next(e)
   })
@@ -864,6 +906,18 @@ export const register: Register = on => {
   })
 
   on('tool.check', { tool: 'mcp__prime__deliver' }, () => ({ decision: 'allow' }))
+  on('tool.check', { tool: 'mcp__prime__language' }, () => ({ decision: 'allow' }))
+
+  on('tool.run', { tool: 'mcp__prime__language' }, async ($, e) => {
+    const { language } = e as unknown as { language?: string }
+    const choice = CHOICES.find(c => c === language)
+
+    try {
+      return choice ? { result: await chooseLanguage($, choice) } : { deny: `Use one of: ${CHOICES.join(', ')}.` }
+    } catch (error) {
+      return { deny: messageOf(error) }
+    }
+  })
 
   on('tool.run', { tool: 'mcp__prime__deliver' }, async ($, e) => {
     const { values } = e as unknown as { values: unknown }
@@ -890,7 +944,7 @@ export const register: Register = on => {
     }
 
     const error =
-      e.status === 'completed' ? '' : `the subagent ${e.status === 'failed' ? 'failed' : 'was stopped'}. ${e.text.slice(-500)}`
+      e.status === 'completed' ? '' : m.flow[e.status === 'failed' ? 'agentFailed' : 'agentStopped'](e.text.slice(-500))
     detach($, notifyFlow($, f.run, { type: 'agent_ended', agent: e.agentId, error }))
 
     return { consumed: 'a flow step: the result goes to the next step' }
@@ -908,11 +962,13 @@ export const register: Register = on => {
       if (action === 'check' && rest.length === 1) {
         const cwd = await $.session.cwd()
 
-        return { text: (await program<{ text: string }>($, { op: 'check', name: text, cwd })).text }
+        const r = await program<{ text: string; source: string }>($, { op: 'check', name: text, cwd })
+
+        return { text: `${r.text}\n${m.flow.noProblems(sourceName(r.source))}` }
       }
 
       if (!isFromUser(e.origin)) {
-        return USER_ONLY
+        return { text: m.userOnly }
       }
 
       if (action === 'approve' && rest.length === 1) {
@@ -929,20 +985,20 @@ export const register: Register = on => {
       }
 
       if (action === 'stop') {
-        return { text: (await stopFlow($, 'you asked to stop')) ? 'Flow stopped.' : 'No flow is running.' }
+        return { text: (await stopFlow($, m.reasons.asked)) ? m.flow.stopped : m.flow.notRunning }
       }
 
       if (action === 'resume') {
         const f = await read($, flow)
-        const rejection = f ? (await notifyFlow($, f.run, { type: 'resume' })).rejection : 'No flow is paused.'
+        const rejection = f ? (await notifyFlow($, f.run, { type: 'resume' })).rejection : m.flow.notPaused
 
-        return { text: rejection ?? 'Flow resumed.' }
+        return { text: rejection ?? m.flow.resumed }
       }
     } catch (error) {
       return { text: messageOf(error) }
     }
 
-    return { text: 'Use /flow, /flow run <name> [parameters], /flow check <name>, /flow approve <name>, /flow stop or /flow resume.' }
+    return { text: m.flow.usage }
   })
 
   on('command.run', { command: 'objective' }, async ($, e) => {
@@ -953,13 +1009,13 @@ export const register: Register = on => {
     }
 
     if (!isFromUser(e.origin)) {
-      return USER_ONLY
+      return { text: m.userOnly }
     }
 
     if (text === 'clear') {
       await update($, objective, () => null)
 
-      return { text: 'Objective cleared.' }
+      return { text: m.objective.cleared }
     }
 
     if (text === 'pause' || text === 'resume') {
@@ -971,16 +1027,16 @@ export const register: Register = on => {
         return o && changed ? { ...o, status: to } : o
       })
 
-      return { text: changed ? `Objective ${to}.` : `There is no ${from} objective.` }
+      return { text: changed ? m.objective.changed(to) : m.objective.notThere(from) }
     }
 
     if (text.length > 4000) {
-      return { text: 'The objective is over 4000 characters. Shorten it and send it again.' }
+      return { text: m.objective.tooLong }
     }
 
     await update($, objective, () => ({ text, status: 'active' as const, evidence: [] }))
 
-    return { text: `Objective set: ${text}\nTo work on it without questions, run /autonomous.` }
+    return { text: m.objective.set(text) }
   })
 
   on('command.run', { command: 'gate' }, async ($, e) => {
@@ -991,13 +1047,13 @@ export const register: Register = on => {
     }
 
     if (!isFromUser(e.origin)) {
-      return USER_ONLY
+      return { text: m.userOnly }
     }
 
     if (command === 'clear') {
       await update($, gates, () => [])
 
-      return { text: 'Gates cleared.' }
+      return { text: m.gates.cleared }
     }
 
     const number = /^remove\s+(\d+)$/.exec(command)?.[1]
@@ -1006,33 +1062,29 @@ export const register: Register = on => {
       const chosen = (await read($, gates))[Number(number) - 1]
 
       if (!chosen) {
-        return { text: `There is no gate ${number}.\n${await showAll($)}` }
+        return { text: `${m.gates.notThere(number)}\n${await showAll($)}` }
       }
 
       await update($, gates, list => list.filter(g => g.command !== chosen.command))
 
-      return { text: `Gate removed: ${chosen.command}` }
+      return { text: m.gates.removed(chosen.command) }
     }
 
     if (command === 'run') {
       if ((await read($, gates)).length === 0) {
-        return { text: 'No gates. Add one with /gate <command>.' }
+        return { text: m.gates.noneToRun }
       }
 
       try {
         const failed = await checkGates($, { again: true })
 
-        return {
-          text: failed
-            ? `The gate \`${failed.command}\` failed.\n${failed.output || '(no output)'}`
-            : 'Every gate passed.',
-        }
+        return { text: failed ? m.gates.failedWith(failed.command, failed.output || m.noOutput) : m.gates.everyPassed }
       } catch (error) {
-        return { text: `The gate did not run. ${messageOf(error)}` }
+        return { text: m.gates.didNotRun(messageOf(error)) }
       }
     }
 
-    const request = parseGate(command)
+    const request = parseGate(m, command)
 
     if ('error' in request) {
       return { text: request.error }
@@ -1048,14 +1100,14 @@ export const register: Register = on => {
 
   on('command.run', { command: 'autonomous' }, async ($, e) => {
     if (!isFromUser(e.origin)) {
-      return USER_ONLY
+      return { text: m.userOnly }
     }
 
     if (e.args.trim() === 'stop') {
-      return { text: (await stop($, 'you asked to stop')) ? 'Autonomous mode stopped.' : 'Autonomous mode was not on.' }
+      return { text: (await stop($, m.reasons.asked)) ? m.autonomous.stopped : m.autonomous.wasOff }
     }
 
-    const request = parseRequest(e.args)
+    const request = parseRequest(m, e.args)
 
     if ('error' in request) {
       return { text: request.error }
@@ -1064,13 +1116,13 @@ export const register: Register = on => {
     const current = await read($, autonomous)
 
     if (current && current.phase !== 'stopped') {
-      return { text: `Already on: ${progress(current)}. Run /autonomous stop first.` }
+      return { text: m.autonomous.alreadyOn(progress(m, current)) }
     }
 
     const currentObjective = await read($, objective)
 
     if (!request.task && currentObjective?.status !== 'active') {
-      return { text: 'Say the task (/autonomous fix test X) or set an /objective first.' }
+      return { text: m.autonomous.noTask }
     }
 
     const startedAt = await $.clock.now()
@@ -1088,30 +1140,36 @@ export const register: Register = on => {
     redraw?.cancel()
     redraw = $.clock.every(REDRAW, () => $.ui.invalidate('ui.render'))
     void $.ui.open({ id: PANE, title: 'Prime' })
-    const text = initialText(request.task, currentObjective, await read($, gates))
+    const text = initialText(m, request.task, currentObjective, await read($, gates))
     // In a timer: inside command.run the engine refuses prompt.submit, which would wait for this command to end.
     $.clock.after(0, () => void send($, text).catch(error => stop($, messageOf(error))))
     const { rounds, turns, minutes, tokens } = request.limits
 
-    return { text: `Autonomous mode is on. Limits: ${rounds} rounds, ${turns} turns, ${minutes} minutes, ${tokens} tokens. To stop it: /autonomous stop.` }
+    return { text: m.autonomous.started(rounds, turns, minutes, tokens) }
   })
 
   on('command.run', { command: 'refine' }, ($, e) => {
     if (!isFromUser(e.origin)) {
-      return USER_ONLY
+      return { text: m.userOnly }
     }
 
-    const text = refineText(e.args.trim())
+    const text = m.prompt.refine(e.args.trim())
     $.clock.after(0, () => void $.prompt.submit({ text }).catch(error => $.ui.toast(`refine: ${messageOf(error)}`)))
 
-    return { text: 'Refining what this conversation taught.' }
+    return { text: m.prime.refining }
   })
 
   on('command.run', { command: 'prime' }, async ($, e) => {
-    if (e.args.trim() === 'reset') {
+    const [action = '', ...rest] = e.args.trim().split(/\s+/)
+
+    if (action === 'language') {
+      return { text: await languageCommand($, rest.join(' ')) }
+    }
+
+    if (action === 'reset') {
       await shutDownRepl($, await $.session.id())
 
-      return { text: 'Python REPL closed. The next call opens another one, with no variables.' }
+      return { text: m.prime.reset }
     }
 
     await $.ui.open({ id: PANE, title: 'Prime' })
@@ -1174,7 +1232,7 @@ export const register: Register = on => {
     }
 
     inTurn = false
-    void watchProcesses($).catch(error => $.ui.toast(`prime: could not watch the bash(): ${messageOf(error)}`))
+    void watchProcesses($).catch(error => $.ui.toast(m.prime.cannotWatch(messageOf(error))))
 
     if (e.reason === 'answer') {
       const turns = responses.turn === e.turnId ? responses.total : 0
@@ -1184,15 +1242,15 @@ export const register: Register = on => {
       // No await: the gates can take minutes and must not hold the end of the turn.
       void afterTurn($, turns, tokens).catch(error => stop($, messageOf(error)))
     } else {
-      await stop($, e.reason === 'aborted' ? 'the turn was interrupted' : 'the turn ended with an error')
+      await stop($, e.reason === 'aborted' ? m.reasons.interrupted : m.reasons.turnError)
     }
 
     return result
   })
 
   on('session.stop', async ($, e, next) => {
-    await stop($, 'you pressed Stop')
-    detach($, stopFlow($, 'you pressed Stop'))
+    await stop($, m.reasons.pressedStop)
+    detach($, stopFlow($, m.reasons.pressedStop))
 
     return next(e)
   })
@@ -1200,8 +1258,8 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     await Promise.allSettled([
       shutDownRepl($, e.sessionId),
-      stop($, 'the session ended'),
-      stopFlow($, 'the session ended'),
+      stop($, m.reasons.sessionEnded),
+      stopFlow($, m.reasons.sessionEnded),
     ])
 
     return next(e)
@@ -1216,7 +1274,7 @@ export const register: Register = on => {
     const { Box, Button, Text } = ui
     const a = await read($, autonomous)
     const isOn = a !== null && a.phase !== 'stopped'
-    const text = bandText(await read($, objective), await read($, gates), a, await read($, flow))
+    const text = bandText(m, await read($, objective), await read($, gates), a, await read($, flow))
 
     return (
       <Box gap={1}>
@@ -1226,8 +1284,8 @@ export const register: Register = on => {
             {text}
           </Text>
         </Box>
-        <Button key="panel" label="Panel" onPress={async () => void (await $.ui.open({ id: PANE, title: 'Prime' }))} />
-        {isOn && <Button key="stop" label="Stop" onPress={async () => void (await stop($, 'you asked to stop'))} />}
+        <Button key="panel" label={m.band.panel} onPress={async () => void (await $.ui.open({ id: PANE, title: 'Prime' }))} />
+        {isOn && <Button key="stop" label={m.autonomous.stop} onPress={async () => void (await stop($, m.reasons.asked))} />}
       </Box>
     )
   })
@@ -1244,23 +1302,23 @@ export const register: Register = on => {
     }
 
     return e.props.placement === 'widget'
-      ? widget(ui, status)
-      : panel(ui, status, {
+      ? widget(m, ui, status)
+      : panel(m, ui, status, {
           runGates: () => runGatesNow($),
-          stop: async () => void (await stop($, 'you asked to stop')),
-          stopFlow: async () => void (await stopFlow($, 'you asked to stop')),
+          stop: async () => void (await stop($, m.reasons.asked)),
+          stopFlow: async () => void (await stopFlow($, m.reasons.asked)),
         })
   })
 
   on('ui.render', { component: 'Placed' }, async ($, e, next) => {
     const found = e.props.plugin === 'prime' ? (await read($, cards)).find(c => c.id === e.props.id) : undefined
 
-    return found ? card($.ui.resolve(e), found.body) : next(e)
+    return found ? card(m, $.ui.resolve(e), found.body) : next(e)
   })
 
   on('ui.render', { component: 'ToolUse', props: { tool: 'mcp__prime__python' } }, async ($, e, next) => {
     const row = await next(e)
-    const line = e.props.isRunning || e.props.isErrored ? '' : cellLine(e.props.output)
+    const line = e.props.isRunning || e.props.isErrored ? '' : cellLine(m, e.props.output)
 
     return line ? underPython($.ui.resolve(e), row, line) : row
   })
@@ -1272,9 +1330,9 @@ export const register: Register = on => {
       return next(e)
     }
 
-    return approvalCard($.ui.resolve(e), a, {
+    return approvalCard(m, $.ui.resolve(e), a, {
       approve: () => approveShown($, a.shown),
-      refuse: () => answerApproval($, a.shown, '', `Not approved. Nothing ran. To decide again: /flow run ${a.request}`),
+      refuse: () => answerApproval($, a.shown, '', m.approval.refused(a.request), false),
     })
   })
 
@@ -1294,12 +1352,12 @@ export const register: Register = on => {
         {below}
         {command !== '' && (
           <Button key="gate" onPress={() => fillPrompt($, `/gate ${command}`)}>
-            Add as gate <Text dimColor>Puts /gate and the command in the prompt</Text>
+            {m.menu.gate} <Text dimColor>{m.menu.gateHint}</Text>
           </Button>
         )}
         {text !== '' && (
           <Button key="objective" onPress={() => fillPrompt($, `/objective ${text}`)}>
-            Set as objective <Text dimColor>Puts /objective and the text in the prompt</Text>
+            {m.menu.objective} <Text dimColor>{m.menu.objectiveHint}</Text>
           </Button>
         )}
       </Box>
