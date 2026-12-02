@@ -19,10 +19,9 @@ It is inspired by [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent
 
 You need:
 
-- Claude Code with support for mods (tested on versions 2.1.330 and 2.1.332);
-- macOS or Linux. The mod was tested on macOS; **it does not work on Windows**;
-- Python 3.9 or newer, as the `python3` command;
-- [Rust](https://rustup.rs), only if you are going to use flows.
+- Claude Code with support for mods (tested on versions 2.1.330 to 2.1.334);
+- macOS or Linux; **it does not work on Windows**;
+- Python 3.9 or newer, as the `python3` command.
 
 In the terminal:
 
@@ -154,7 +153,9 @@ The mod comes with one, which reviews the Git changes in parts, verifies each fi
 /flow run review-changes base=main
 ```
 
-It uses up to 7 subagents, plus one for each step that has to be retried. The first use of `/flow` builds a small program and takes about a minute.
+It uses up to 7 subagents, plus one for each step that has to be retried. The first use of `/flow` downloads a small program, of about 2 MB. If it cannot, it builds the program with [Rust](https://rustup.rs), which takes about a minute.
+
+If the session closes halfway, the flow waits, paused. Open the same session again (`claude --resume`) and use `/flow resume`: the steps that had finished do not run again.
 
 To create your own, see [How to create a flow](docs/FLOWS.md).
 
@@ -167,19 +168,19 @@ At the end of a conversation, `/refine` asks Claude to look for a mistake that r
 - **Gates and the Python steps of a flow run without asking for permission.** That is why only you can start them.
 - **A flow that comes from the project only runs after you approve it.** `/flow run` shows its steps, its files and what changed since your last approval, with a button that approves exactly those files and runs the flow. When a file cannot be shown whole, there is no button: read the folder in `.claude/flows` and use `/flow approve <name>`. If any file of the flow changes, it needs your approval again. The approval covers the folder of the flow, not other files of the project that its Python imports.
 - **Autonomous mode and flows spend tokens from your account**, like any conversation. Start with the default limits.
-- **The mod does not collect or send usage data.** It only uses the internet to install, to update and, on the first flow, to download the code it builds.
+- **The mod does not collect or send usage data.** It only uses the internet to install, to update and, on the first flow, to download its program from the releases of this repository. The mod only runs it if it matches the SHA-256 that came with the mod.
 
 ## Common problems
 
 | What you see | What to do |
 | --- | --- |
 | There is no ◆ Prime line and `/prime` does not exist | Open a new session. Check with `claude plugin list` that the mod is enabled. |
-| "Flows need Rust…" | Install [Rust](https://rustup.rs) and try again. |
+| "Flows need a small program…" | Check the internet and try again, or install [Rust](https://rustup.rs) so that the mod builds it. |
 | "…you have not approved its current files" | The flow comes from the project. Read what the card shows and use its button, or read the folder and use `/flow approve <name>`. |
 | "prime works on macOS and Linux, not on Windows." | The scripts of the mod do not run on Windows. |
 | "Say the task… or set an /objective first" | `/autonomous` needs a task on the same line or an active objective. |
-| A flow shows as "paused" | A step failed or a limit ran out. Fix the cause and use `/flow resume`, or give up with `/flow stop`. |
-| A flow shows as "stopped" after you reopen the session | It does not continue in another session. Start it again. |
+| A flow shows as "paused" | A step failed, a limit ran out or the session closed. Fix the cause and use `/flow resume`, or give up with `/flow stop`. |
+| `/flow resume` finds no flow after you closed the session | It only continues in the same session: open it with `claude --resume`. In another one, start it again. |
 | Python has old variables | Use `/prime reset`. |
 
 Found another problem? [Open an issue](https://github.com/alexkads/claude-prime/issues).
@@ -211,4 +212,4 @@ claude plugin uninstall prime@claude-prime
 
 ## License
 
-[MIT](LICENSE). `pa-factory`, used by the flows, comes from Prime Agent and is also MIT.
+[MIT](LICENSE). `pa-factory`, used by the flows, comes from Prime Agent and is also MIT: its copy and its license are in [`vendor/prime-agent`](vendor/prime-agent).

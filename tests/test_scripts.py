@@ -1,4 +1,8 @@
 """Tests the REPL, the gates and the steps with real processes: python3 tests/test_scripts.py"""
+import functools
+import hashlib
+import http.server
+import itertools
 import json
 import os
 import re
@@ -6,9 +10,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import unittest.mock
 import uuid
+from pathlib import Path
 
 SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts")
 
@@ -299,6 +306,122 @@ class Approval(unittest.TestCase):
         files, hidden = self.compare({"a.py": b"x\n" * 12000, "b.py": b"y\n" * 12000, "c.py": b"z" * 70000})
         self.assertEqual(hidden, ["b.py", "c.py"])
         self.assertEqual(files["b.py"][1], "")
+
+
+class Program(unittest.TestCase):
+    """Where the flow program comes from: a release, or the code when there is none."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        sys.path.insert(0, SCRIPTS)
+        self.addCleanup(sys.path.remove, SCRIPTS)
+        import flow
+
+        self.flow, self.built = flow, []
+        self.server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), functools.partial(Quiet, directory=str(self.folder / "site")))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.set(DATA=self.folder / "data", ROOT=self.folder / "mod", version=lambda: "c0de",
+                 RELEASES="http://127.0.0.1:%d" % self.server.server_port,
+                 build=lambda target, request: self.built.append(target))
+        (self.folder / "mod").mkdir()
+        (self.folder / "site" / "v1").mkdir(parents=True)
+        (self.folder / "data" / "program" / "old").mkdir(parents=True)
+
+    def set(self, **values):
+        for name, value in values.items():
+            patch = unittest.mock.patch.object(self.flow, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def publish(self, content=b"#!/bin/sh\necho hi\n", code="c0de", expected=None):
+        names = ["prime-flow-%s-%s" % p for p in itertools.product(("macos", "linux"), ("arm64", "x86_64"))]
+        for name in names:
+            (self.folder / "site" / "v1" / name).write_bytes(content)
+        digest = hashlib.sha256(content if expected is None else expected).hexdigest()
+        (self.folder / "mod" / "programs.json").write_text(
+            json.dumps({"release": "v1", "code": code, "sha256": dict.fromkeys(names, digest)}))
+
+    def test_downloads_the_published_program_once(self):
+        for curl in (True, False):
+            with self.subTest(curl=curl):
+                if not curl:
+                    self.set(shutil=unittest.mock.Mock(wraps=self.flow.shutil, which=lambda *_, **__: None))
+                self.publish()
+                program = self.flow.program({})
+                self.assertEqual(subprocess.check_output([str(program)]), b"hi\n")
+                # Only the new program stays, and it does not need the internet again.
+                self.assertEqual([p.name for p in (self.folder / "data" / "program").iterdir()], ["c0de"])
+                self.assertEqual([p.name for p in program.parent.iterdir()], ["prime-flow"])
+                for file in (self.folder / "site" / "v1").iterdir():
+                    file.unlink()
+                self.assertEqual(self.flow.program({}), program)
+                program.unlink()
+        self.assertEqual(self.built, [])
+
+    def test_a_program_with_another_sum_does_not_run_and_nothing_is_built(self):
+        self.publish(expected=b"the real one")
+        with self.assertRaisesRegex(RuntimeError, "não é o que esta versão do mod espera"):
+            self.flow.program({"language": "pt-BR"})
+        self.assertEqual([p for p in (self.folder / "data").rglob("*") if p.name.startswith("prime-flow")], [])
+        self.assertEqual(self.built, [])
+
+    def test_builds_when_there_is_no_program_for_this_code(self):
+        target = self.folder / "data" / "program" / "c0de"
+        self.flow.program({})
+        self.publish(code="another")
+        self.flow.program({})
+        self.publish()
+        for file in (self.folder / "site" / "v1").iterdir():
+            file.unlink()
+        self.flow.program({})
+        self.publish()
+        self.set(platform=unittest.mock.Mock(machine=lambda: "riscv64"))
+        self.flow.program({})
+        self.assertEqual(self.built, [target] * 4)
+
+    def test_without_the_program_and_without_rust_it_says_what_to_do(self):
+        with tempfile.TemporaryDirectory() as home:
+            r = subprocess.run([sys.executable, "-c", "import flow; flow.build(flow.Path('x'), {})"], cwd=SCRIPTS,
+                               env={"HOME": home, "PATH": ""}, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertIn("install Rust", r.stderr)
+
+
+class Unfinished(unittest.TestCase):
+    """The flow a session had when it closed."""
+
+    def test_only_the_last_run_of_the_session_and_only_if_it_can_go_on(self):
+        with tempfile.TemporaryDirectory() as data:
+            def add(run, session, status):
+                folder = os.path.join(data, "runs", run)
+                os.makedirs(folder)
+                for name, text in (("session", session), ("state.json", json.dumps({"status": status}))):
+                    with open(os.path.join(folder, name), "w") as f:
+                        f.write(text)
+
+            def find(session):
+                r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "flow.py")], capture_output=True, text=True,
+                                   input=json.dumps({"op": "unfinished", "session": session}),
+                                   env={**os.environ, "CLAUDE_PLUGIN_DATA": data})
+                return json.loads(r.stdout)["run"]
+
+            self.assertIsNone(find("a"))
+            add("1-1", "a", "paused")
+            add("2-1", "b", "running")
+            os.makedirs(os.path.join(data, "runs", "3-1", "flow"))  # refused: it has no session
+            self.assertEqual(find("a"), os.path.join(data, "runs", "1-1"))
+            self.assertEqual(find("b"), os.path.join(data, "runs", "2-1"))
+            add("4-1", "a", "completed")
+            self.assertIsNone(find("a"))
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
 
 
 class Windows(unittest.TestCase):

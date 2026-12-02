@@ -1,4 +1,5 @@
-"""Calls the flow program (Rust), building it the first time. One JSON in, one JSON out."""
+"""Calls the flow program (Rust), one JSON in, one JSON out. The first time, it downloads the program, or
+builds it where there is none ready."""
 
 import json
 import os
@@ -13,20 +14,27 @@ if os.name == "nt":
 import difflib
 import fcntl
 import hashlib
+import platform
 import shutil
 import subprocess
 import tempfile
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get("CLAUDE_PLUGIN_DATA") or Path.home() / ".cache" / "claude-prime")
+RELEASES = "https://github.com/alexkads/claude-prime/releases/download"
+DOWNLOAD_SECONDS = 120
 
 
 def version():
     """Changes with the code, not only with the version number."""
     digest = hashlib.sha256()
-    for file in [ROOT / "Cargo.toml", ROOT / "Cargo.lock", *sorted((ROOT / "src").glob("*.rs"))]:
-        digest.update(file.name.encode() + b"\0" + file.read_bytes())
+    files = [ROOT / "Cargo.toml", ROOT / "Cargo.lock"]
+    for folder in ("src", "vendor"):
+        files += [f for f in (ROOT / folder).rglob("*") if f.suffix == ".rs" or f.name == "Cargo.toml"]
+    for name, file in sorted((f.relative_to(ROOT).as_posix(), f) for f in files):
+        digest.update(name.encode() + b"\0" + file.read_bytes())
     return digest.hexdigest()[:16]
 
 
@@ -38,8 +46,48 @@ def program(request):
     with open(DATA / "building", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not ready.exists():
-            build(ready.parent.parent, request)
+            if not download(ready, request):
+                build(ready.parent.parent, request)
+            for old in (DATA / "program").iterdir():
+                if old != ready.parent.parent:
+                    shutil.rmtree(old, ignore_errors=True)
     return ready
+
+
+def download(ready, request):
+    """Puts the published program of this exact code in place. False: there is none, or no internet."""
+    machine = {"aarch64": "arm64", "amd64": "x86_64"}.get(platform.machine().lower(), platform.machine().lower())
+    name = f"prime-flow-{'macos' if sys.platform == 'darwin' else sys.platform}-{machine}"
+    try:
+        published = json.loads((ROOT / "programs.json").read_text())
+    except (OSError, ValueError):
+        return False
+    expected = published["sha256"].get(name)
+    if published["code"] != version() or not expected:
+        return False
+    ready.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ready.parent) as folder:
+        file = Path(folder) / name
+        if not fetch(f"{RELEASES}/{published['release']}/{name}", file):
+            return False
+        if hashlib.sha256(file.read_bytes()).hexdigest() != expected:
+            raise RuntimeError(say(request, "wrong_program"))
+        file.chmod(0o755)
+        file.replace(ready)
+    return True
+
+
+def fetch(url, file):
+    curl = shutil.which("curl")  # first: the Python of python.org comes to macOS without certificates
+    if curl:
+        command = [curl, "-fsSL", "--connect-timeout", "10", "--max-time", str(DOWNLOAD_SECONDS), "-o", str(file), url]
+        return subprocess.run(command, capture_output=True).returncode == 0
+    try:
+        with urllib.request.urlopen(url, timeout=10) as source, open(file, "wb") as target:
+            shutil.copyfileobj(source, target)
+        return True
+    except OSError:
+        return False
 
 
 def build(target, request):
@@ -58,9 +106,6 @@ def build(target, request):
     if r.returncode != 0:
         shutil.rmtree(target, ignore_errors=True)
         raise RuntimeError(say(request, "did_not_build", error=r.stderr[-1500:]))
-    for old in target.parent.iterdir():
-        if old != target:
-            shutil.rmtree(old, ignore_errors=True)
 
 
 MAX_SHOWN = 60_000  # characters, in all the files of one request for approval
@@ -116,8 +161,23 @@ def compare(shown, saved):
     return {"files": files, "hidden": hidden}
 
 
+def unfinished(session):
+    """The last run of this session, if it can still go on."""
+    for run in sorted((DATA / "runs").glob("*"), reverse=True):
+        try:
+            if (run / "session").read_text() == session:
+                state = json.loads((run / "state.json").read_text())
+                return str(run) if state["status"] in ("running", "paused") else None
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def main():
     request = json.load(sys.stdin)
+    if request.get("op") == "unfinished":
+        print(json.dumps({"run": unfinished(request["session"])}))
+        return
     if "cwd" in request:
         request["root"] = str(DATA / "runs")
         request["approved"] = str(DATA / "approved")
@@ -139,6 +199,8 @@ def main():
     output = r.stdout
     if request.get("op") == "start" and r.returncode == 0:
         response = json.loads(output)
+        if "run" in response and request.get("session"):
+            (Path(response["run"]) / "session").write_text(request["session"])
         refusal = response.get("refusal")
         if refusal:
             refusal.update(compare(refusal["shown"], refusal.pop("saved")))

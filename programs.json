@@ -1,0 +1,10 @@
+{
+  "release": "v0.8.0",
+  "code": "08a0ed3a817328da",
+  "sha256": {
+    "prime-flow-macos-arm64": "2a4c1feb7b59972962883e04414026e0f945241c4cd654c8591f9a0b1a4a512f",
+    "prime-flow-macos-x86_64": "2170ce290e406d951619d3ca99d23f4c308f4834162c8c14649e696a50496f47",
+    "prime-flow-linux-x86_64": "5900539001f9668991fbea7a2d69d782b822b00d43215070d083fc1605b6668d",
+    "prime-flow-linux-arm64": "8ea95c1b71130e83b9bfa084ac536b5a3a88dcdb70232030b1fc91dd8cc743c8"
+  }
+}

@@ -1,15 +1,32 @@
+[workspace]
+members = ["vendor/prime-agent/crates/pa-factory"]
+
+# What pa-factory takes from the workspace of Prime Agent, where it comes from.
+[workspace.package]
+version = "0.10.7"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+toml = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [package]
 name = "prime-flow"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "Runs the flows of the prime mod: it decides the next step, the mod carries it out"
 license = "MIT"
 publish = false
 
 [dependencies]
-pa-factory = { git = "https://github.com/PrimeIntellect-ai/prime-agent", rev = "e955fba0803be8450ade01644e3d8082052ae763" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+pa-factory = { path = "vendor/prime-agent/crates/pa-factory" }
+serde.workspace = true
+serde_json.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

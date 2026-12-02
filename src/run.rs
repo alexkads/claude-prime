@@ -122,6 +122,10 @@ pub enum Event {
     /// The deadline given in the previous response has come.
     Timeout,
     Resume,
+    /// The session is gone, and its subagents and steps with it: the flow waits for a resume.
+    Interrupt {
+        reason: String,
+    },
     Stop {
         reason: String,
     },
@@ -141,6 +145,8 @@ struct Engine<'a> {
     now: u64,
     actions: Vec<Value>,
     rejection: Option<String>,
+    /// The main conversation is not told: a notice would start a turn by itself in the session that opens.
+    silent: bool,
 }
 
 impl Run {
@@ -199,6 +205,7 @@ impl<'a> Engine<'a> {
             now,
             actions: Vec::new(),
             rejection: None,
+            silent: false,
         }
     }
 
@@ -277,17 +284,15 @@ impl<'a> Engine<'a> {
             }
             Event::Timeout => self.check_deadlines(),
             Event::Resume => self.resume(),
-            Event::Stop { reason } => {
-                if self.run.is_over() {
-                    self.rejection = Some(say!(
-                        "No flow is running.",
-                        "Nenhum fluxo está rodando.",
-                        "Ningún flujo está en marcha."
-                    ));
-                } else {
-                    self.finish(Status::Stopped, reason);
-                }
+            Event::Interrupt { .. } | Event::Stop { .. } if self.run.is_over() => {
+                self.rejection = Some(say!(
+                    "No flow is running.",
+                    "Nenhum fluxo está rodando.",
+                    "Ningún flujo está en marcha."
+                ));
             }
+            Event::Interrupt { reason } => self.interrupt(reason),
+            Event::Stop { reason } => self.finish(Status::Stopped, reason),
         }
     }
 
@@ -437,6 +442,19 @@ impl<'a> Engine<'a> {
             self.run.status = Status::Paused;
             self.run.reason = reason;
         }
+    }
+
+    /// Puts back in the queue what was running, without counting it as a failure. What is done stays.
+    fn interrupt(&mut self, reason: String) {
+        for l in self.running() {
+            self.cancel(l);
+            let item = self.item(l);
+            item.progress = Progress::Queued;
+            item.agent = None;
+            item.values.clear();
+        }
+        self.pause(reason);
+        self.silent = true;
     }
 
     fn finish(&mut self, status: Status, reason: String) {
@@ -838,6 +856,7 @@ impl<'a> Engine<'a> {
             .then(|| self.next_deadline())
             .flatten();
         let notice = (changed
+            && !self.silent
             && matches!(
                 self.run.status,
                 Status::Paused | Status::Completed | Status::Failed
@@ -888,11 +907,16 @@ impl<'a> Engine<'a> {
                     last.is_some_and(|e| e.items.iter().any(|i| i.progress == Progress::Failed));
                 let cut_short = last
                     .is_some_and(|e| matches!(e.progress, Progress::Queued | Progress::Running));
+                let idle = self.run.status == Status::Paused
+                    && last
+                        .is_some_and(|e| !e.items.iter().any(|i| i.progress == Progress::Running));
                 let progress = match last.map(|e| e.progress) {
                     None => "waiting",
                     Some(_) if failed => "failed",
                     Some(_) if self.run.is_over() && cut_short => "stopped",
                     Some(Progress::Queued) => "queued",
+                    // Paused, with items left to do and none at work.
+                    Some(Progress::Running) if idle => "queued",
                     Some(Progress::Running) => "running",
                     Some(Progress::Done) => "done",
                     Some(Progress::Failed | Progress::Stopped) => "failed",
