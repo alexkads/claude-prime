@@ -8,6 +8,7 @@ Mod do Claude Code que traz o modo de trabalho do [Prime Agent](https://github.c
 | `/portao <comando>` | Acrescenta um comando que diz se o trabalho terminou. Também `limpar`. |
 | `/autonomo [--rodadas N] [--turnos N] [--minutos N] [--tokens N] [tarefa]` | Trabalha sem perguntar. Também `parar`. |
 | `/fluxo rodar <nome> [parâmetro=valor]` | Roda subagentes em etapas, com saídas conferidas. Sozinho, lista os fluxos. Também `conferir <nome>`, `parar` e `retomar`. |
+| `/refinar [foco]` | Procura na conversa o que vale guardar e propõe uma mudança pequena na memória, numa skill, num agente ou no `CLAUDE.md`. |
 | `/prime` | Abre o painel. `/prime reiniciar` zera o REPL. |
 
 O modelo ganha `mcp__prime__python` (REPL persistente) e `mcp__prime__meta` (ver e concluir a meta).

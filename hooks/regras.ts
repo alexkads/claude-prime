@@ -92,6 +92,16 @@ export function textoEncerrar(motivo: string): string {
   return `[Modo autônomo encerrado: ${motivo}]\n\nNão comece trabalho novo. Resuma o que foi feito, o que falta, os bloqueios com evidência e o próximo passo. O limite no fim não é conclusão: não feche a meta por causa dele.`
 }
 
+export function textoRefinar(foco: string): string {
+  return `[O usuário pediu para refinar o que esta conversa ensinou]
+${foco && `\nFoco: ${foco}\n`}
+1. Ache na conversa um erro que se repetiu, uma correção do usuário ou uma tática que funcionou e serve de novo. Cite a evidência. Não guarde ruído de uma vez só, hipótese sem comprovação nem saída passageira. Se não houver nada que valha, diga isso em uma linha e pare.
+2. Escolha o menor lugar que resolve: fato, decisão ou preferência durável vai para a memória; procedimento repetido, para uma skill que já existe (nova só se nenhuma servir); papel de delegação repetido, para um agente em .claude/agents; regra curta de comportamento, para o CLAUDE.md.
+3. Leia o que já está escrito nesse lugar. Prefira corrigir ou apagar uma entrada a criar outra, e não reescreva o conjunto.
+4. Memória pode ser gravada direto. Para skill, agente ou CLAUDE.md, mostre o trecho exato e espere o OK do usuário antes de gravar.
+5. Termine dizendo o que mudou ou o que propõe, por qual evidência, e em que situação dá para ver se melhorou.`
+}
+
 export function textoAvisos(avisos: readonly Aviso[]): string {
   return [
     '[Modo Prime: terminou comando iniciado com bash() no REPL]',

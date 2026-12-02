@@ -16,6 +16,7 @@ import {
   textoContinuar,
   textoEncerrar,
   textoInicial,
+  textoRefinar,
   tituloFluxo,
 } from './regras'
 
@@ -491,6 +492,12 @@ export const register: Register = on => {
       immediate: true,
     })
     await $.command.register({
+      name: 'refinar',
+      description: 'Guarda o que a conversa ensinou, em mudanças pequenas e com evidência',
+      argumentHint: '[foco]',
+      immediate: true,
+    })
+    await $.command.register({
       name: 'prime',
       description: 'Abre o painel da meta, dos portões e do modo autônomo',
       argumentHint: '[reiniciar]',
@@ -759,6 +766,17 @@ export const register: Register = on => {
     const { rodadas, turnos, minutos, tokens } = pedido.limites
 
     return { text: `Autônomo ligado. Limites: ${rodadas} rodadas, ${turnos} turnos, ${minutos} minutos, ${tokens} tokens. Para parar: /autonomo parar.` }
+  })
+
+  on('command.run', { command: 'refinar' }, ($, e) => {
+    if (!doUsuario(e.origin)) {
+      return SO_USUARIO
+    }
+
+    const text = textoRefinar(e.args.trim())
+    $.clock.after(0, () => void $.prompt.submit({ text }).catch(erro => $.ui.toast(`refinar: ${mensagemDe(erro)}`)))
+
+    return { text: 'Refinando o que esta conversa ensinou.' }
   })
 
   on('command.run', { command: 'prime' }, async ($, e) => {

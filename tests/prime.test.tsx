@@ -368,3 +368,19 @@ test('só o usuário roda um fluxo, e parar cancela o subagente', async ($, on) 
   expect(cancelados).toEqual(['a1'])
   expect(JSON.stringify(await comando($, 'fluxo', 'parar'))).toContain('Nenhum fluxo')
 })
+
+test('/refinar manda o pedido com o foco, e só o usuário pode', async ($, on) => {
+  const { enviados, relogio } = motor(on, () => aprova)
+  const negado = await $.command.run({
+    command: 'refinar',
+    args: '',
+    origin: { kind: 'plugin', plugin: 'x' } as never,
+    presentation: TELA,
+  })
+  expect(JSON.stringify(negado)).toContain('Só o usuário')
+  await comando($, 'refinar', 'os testes')
+  await relogio.settle()
+  await relogio.advance(1)
+  expect(enviados).toHaveLength(1)
+  expect(enviados[0]).toContain('Foco: os testes')
+})
