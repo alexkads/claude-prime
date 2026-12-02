@@ -34,12 +34,35 @@ export type Autonomo = {
 /** Um comando de bash() que terminou sem o modelo ver o resultado. */
 export type Aviso = { comando: string; codigo: number; segundos: number; saida: string; arquivo: string }
 
+/** Como um fluxo está, na forma em que o programa em Rust responde. */
+export type Visao = {
+  fluxo: string
+  situacao: 'rodando' | 'pausado' | 'concluido' | 'falhou' | 'parado'
+  motivo: string
+  etapas: {
+    id: string
+    andamento: 'espera' | 'fila' | 'rodando' | 'feito' | 'falhou' | 'parado'
+    vezes: number
+    prontos: number
+    itens: number
+  }[]
+}
+
+export type Fluxo = {
+  /** A pasta da execução. */
+  execucao: string
+  /** Os subagentes desta execução. */
+  agentes: string[]
+  visao: Visao
+}
+
 declare module 'claude-code' {
   interface PluginState {
     prime: {
       meta: Shaped<Meta | null>
       portoes: Shaped<Portao[]>
       autonomo: Shaped<Autonomo | null>
+      fluxo: Shaped<Fluxo | null>
     }
   }
 }

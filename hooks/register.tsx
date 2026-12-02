@@ -1,9 +1,11 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, PromptOrigin, Register } from 'claude-code'
+import type { EngineInterface, PromptOrigin, Register, Timer } from 'claude-code'
 
-import type { Aviso, Portao, Prova } from '../types'
+import type { Aviso, Portao, Prova, Visao } from '../types'
 import {
   andamento,
+  ativo,
+  etapas,
   INSTRUCOES,
   lerPedido,
   limiteEsgotado,
@@ -14,6 +16,7 @@ import {
   textoContinuar,
   textoEncerrar,
   textoInicial,
+  tituloFluxo,
 } from './regras'
 
 const PAINEL = 'prime'
@@ -24,6 +27,8 @@ const MAXIMO_CELULA = 540
 const meta = atom({ plugin: 'prime', key: 'meta' } as const, null, { shape: 'meta-1' })
 const portoes = atom({ plugin: 'prime', key: 'portoes' } as const, [], { shape: 'portoes-1' })
 const autonomo = atom({ plugin: 'prime', key: 'autonomo' } as const, null, { shape: 'autonomo-2' })
+
+const fluxo = atom({ plugin: 'prime', key: 'fluxo' } as const, null, { shape: 'fluxo-1' })
 
 type Resposta = {
   saida: string
@@ -234,7 +239,167 @@ async function depoisDoTurno($: EngineInterface, turnos: number, tokens: number)
   await enviar($, textoContinuar(metaAtual, falho, proximo))
 }
 
-/** Portões e modo autônomo rodam comandos sem perguntar: só o usuário os liga. */
+type Acao =
+  | { tipo: 'agente'; chave: string; descricao: string; modelo: string | null; prompt: string }
+  | { tipo: 'python'; chave: string; limite: number }
+  | { tipo: 'cancelar'; agente: string }
+
+type Passo = {
+  erro?: undefined
+  acoes: Acao[]
+  /** Por que o evento não foi aceito. */
+  recusa: string | null
+  /** Milissegundos até o próximo limite de tempo. */
+  prazo: number | null
+  aviso: string | null
+  visao: Visao
+}
+
+/** Um evento do fluxo por vez: cada um lê e grava o mesmo arquivo de estado. */
+let fila: Promise<unknown> = Promise.resolve()
+let prazo: Timer | undefined
+
+function naFila<T>(fazer: () => Promise<T>): Promise<T> {
+  const vez = fila.then(fazer)
+  fila = vez.catch(() => undefined)
+
+  return vez
+}
+
+async function programa<T>($: EngineInterface, pedido: Record<string, unknown>): Promise<T> {
+  const r = await python<T & { erro?: string }>($, ['fluxo.py'], pedido, 600)
+
+  if (r.erro !== undefined) {
+    throw new Error(r.erro)
+  }
+
+  return r
+}
+
+/** Conta ao programa o que aconteceu e faz o que ele mandar. */
+function avisarFluxo($: EngineInterface, execucao: string, evento: Record<string, unknown>): Promise<Passo> {
+  return naFila(() => passo($, execucao, evento))
+}
+
+async function passo($: EngineInterface, execucao: string, evento: Record<string, unknown>): Promise<Passo> {
+  const r = await programa<Passo>($, { op: 'evento', execucao, evento })
+  await fazer($, execucao, r)
+
+  return r
+}
+
+async function fazer($: EngineInterface, execucao: string, r: Passo): Promise<void> {
+  await update($, fluxo, f => (f?.execucao === execucao ? { ...f, visao: r.visao } : f))
+
+  if ((await read($, fluxo))?.execucao !== execucao) {
+    return
+  }
+
+  prazo?.cancel()
+  prazo = r.prazo === null ? undefined : $.clock.after(r.prazo, () => semEspera($, avisarFluxo($, execucao, { tipo: 'tempo' })))
+  $.ui.status(r.visao.situacao === 'rodando' ? `fluxo ${r.visao.fluxo}` : undefined)
+
+  for (const acao of r.acoes) {
+    if (acao.tipo === 'cancelar') {
+      await $.tool.call({ tool: 'TaskStop', task_id: acao.agente }).catch(() => undefined)
+    } else if (acao.tipo === 'python') {
+      semEspera($, etapaPython($, execucao, acao))
+    } else {
+      await iniciarAgente($, execucao, acao)
+    }
+  }
+
+  const { aviso } = r
+
+  if (aviso) {
+    // Num timer, para não segurar a fila nem o comando que chamou.
+    $.clock.after(0, () => semEspera($, $.prompt.submit({ text: aviso })))
+  }
+}
+
+async function iniciarAgente($: EngineInterface, execucao: string, acao: Acao & { tipo: 'agente' }): Promise<void> {
+  const { chave } = acao
+  let agente: string | undefined
+  let erro = 'o Claude Code não iniciou o subagente'
+
+  try {
+    const r = await $.agent.spawn({
+      prompt: acao.prompt,
+      description: acao.descricao,
+      ...(acao.modelo === null ? {} : { model: acao.modelo }),
+    })
+    agente = r.agentId
+    erro = r.deny ?? erro
+  } catch (falha) {
+    erro = mensagemDe(falha)
+  }
+
+  if (agente === undefined) {
+    await passo($, execucao, { tipo: 'resultado', chave, erro })
+
+    return
+  }
+
+  const novo = agente
+  await update($, fluxo, f => (f?.execucao === execucao ? { ...f, agentes: [...f.agentes, novo] } : f))
+  await passo($, execucao, { tipo: 'iniciado', chave, agente })
+}
+
+async function etapaPython($: EngineInterface, execucao: string, acao: Acao & { tipo: 'python' }): Promise<void> {
+  const { chave } = acao
+  const r = await python<Record<string, unknown>>($, ['etapa.py'], acao, acao.limite + 30).catch(erro => ({
+    erro: mensagemDe(erro),
+  }))
+  await avisarFluxo($, execucao, { tipo: 'resultado', chave, ...r })
+}
+
+function semEspera($: EngineInterface, trabalho: Promise<unknown>): void {
+  void trabalho.catch(erro => $.ui.toast(`fluxo: ${mensagemDe(erro)}`))
+}
+
+async function pararFluxo($: EngineInterface, motivo: string): Promise<boolean> {
+  const f = await read($, fluxo)
+
+  if (!ativo(f)) {
+    return false
+  }
+
+  return (await avisarFluxo($, f.execucao, { tipo: 'parar', motivo })).recusa === null
+}
+
+async function rodarFluxo($: EngineInterface, texto: string): Promise<string> {
+  const atual = await read($, fluxo)
+
+  if (ativo(atual)) {
+    return `${tituloFluxo(atual.visao)}. Use /fluxo parar antes.`
+  }
+
+  const r = await programa<Passo & { execucao: string }>($, { op: 'iniciar', texto, pasta: await $.session.cwd() })
+  await update($, fluxo, () => ({ execucao: r.execucao, agentes: [], visao: r.visao }))
+  void $.ui.open({ id: PAINEL, title: 'Prime' })
+  await fazer($, r.execucao, r)
+
+  return `Fluxo ${r.visao.fluxo} começou. O resultado chega aqui. Para parar: /fluxo parar.`
+}
+
+async function verFluxos($: EngineInterface): Promise<string> {
+  const { fluxos, problemas } = await programa<{
+    fluxos: { nome: string; descricao: string; origem: string }[]
+    problemas: string[]
+  }>($, { op: 'listar', pasta: await $.session.cwd() })
+  const f = await read($, fluxo)
+
+  return [
+    f && `${tituloFluxo(f.visao)}\n${etapas(f.visao).join('\n')}\n`,
+    fluxos.length > 0 ? 'Fluxos:' : 'Nenhum fluxo. Crie em .claude/fluxos/<nome>/machine.toml.',
+    ...fluxos.map(x => `- ${x.nome} (${x.origem}): ${x.descricao}`),
+    ...problemas.map(p => `! ${p}`),
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
+/** Portões, fluxos e modo autônomo rodam sem perguntar: só o usuário os liga. */
 function doUsuario(origem: PromptOrigin): boolean {
   return origem.kind === 'composer' || origem.kind === 'bridge' || origem.kind === 'sdk'
 }
@@ -291,6 +456,22 @@ export const register: Register = on => {
       },
       isDeferred: false,
     })
+    await $.tool.register({
+      name: 'entregar',
+      description: 'Entrega as saídas de uma etapa de /fluxo. Só o subagente da etapa usa.',
+      inputSchema: {
+        type: 'object',
+        properties: { valores: { type: 'object', description: 'Uma chave por saída da etapa' } },
+        required: ['valores'],
+      },
+      isDeferred: false,
+    })
+    await $.command.register({
+      name: 'fluxo',
+      description: 'Roda subagentes em etapas, com saídas conferidas',
+      argumentHint: '[rodar <nome> [parâmetros] | conferir <nome> | parar | retomar]',
+      immediate: true,
+    })
     await $.command.register({
       name: 'meta',
       description: 'Define a meta da sessão, que só fecha com prova',
@@ -315,6 +496,9 @@ export const register: Register = on => {
       argumentHint: '[reiniciar]',
       immediate: true,
     })
+
+    // Os subagentes e as etapas de antes não existem mais nesta sessão.
+    semEspera($, pararFluxo($, 'a sessão recomeçou'))
 
     return next(e)
   })
@@ -392,6 +576,79 @@ export const register: Register = on => {
     await update($, meta, m => (m?.status === 'ativa' ? { ...m, status: 'concluida' as const, provas } : m))
 
     return { result: 'Meta concluída.' }
+  })
+
+  on('tool.check', { tool: 'mcp__prime__entregar' }, () => ({ decision: 'allow' }))
+
+  on('tool.run', { tool: 'mcp__prime__entregar' }, async ($, e) => {
+    const { valores } = e as unknown as { valores: unknown }
+    const f = await read($, fluxo)
+
+    if (!f || e.agentId === undefined || !f.agentes.includes(e.agentId)) {
+      return { deny: 'Esta ferramenta é só do subagente de um fluxo em andamento.' }
+    }
+
+    try {
+      const { recusa } = await avisarFluxo($, f.execucao, { tipo: 'entregar', agente: e.agentId, valores })
+
+      return recusa === null ? { result: 'Entregue. Termine com uma frase.' } : { deny: recusa }
+    } catch (erro) {
+      return { deny: mensagemDe(erro) }
+    }
+  })
+
+  on('agent.report', async ($, e, next) => {
+    const f = await read($, fluxo)
+
+    if (!f?.agentes.includes(e.agentId)) {
+      return next(e)
+    }
+
+    const erro =
+      e.status === 'completed' ? '' : `o subagente ${e.status === 'failed' ? 'falhou' : 'foi parado'}. ${e.text.slice(-500)}`
+    semEspera($, avisarFluxo($, f.execucao, { tipo: 'fim', agente: e.agentId, erro }))
+
+    return { consumed: 'etapa de um fluxo: o resultado vai para a etapa seguinte' }
+  })
+
+  on('command.run', { command: 'fluxo' }, async ($, e) => {
+    const [acao = '', ...resto] = e.args.trim().split(/\s+/)
+    const texto = e.args.trim().slice(acao.length).trim()
+
+    try {
+      if (!acao) {
+        return { text: await verFluxos($) }
+      }
+
+      if (acao === 'conferir' && resto.length === 1) {
+        const pasta = await $.session.cwd()
+
+        return { text: (await programa<{ texto: string }>($, { op: 'conferir', nome: texto, pasta })).texto }
+      }
+
+      if (!doUsuario(e.origin)) {
+        return SO_USUARIO
+      }
+
+      if (acao === 'rodar' && texto) {
+        return { text: await naFila(() => rodarFluxo($, texto)) }
+      }
+
+      if (acao === 'parar') {
+        return { text: (await pararFluxo($, 'você mandou parar')) ? 'Fluxo parado.' : 'Nenhum fluxo em andamento.' }
+      }
+
+      if (acao === 'retomar') {
+        const f = await read($, fluxo)
+        const recusa = f ? (await avisarFluxo($, f.execucao, { tipo: 'retomar' })).recusa : 'Nenhum fluxo pausado.'
+
+        return { text: recusa ?? 'Fluxo retomado.' }
+      }
+    } catch (erro) {
+      return { text: mensagemDe(erro) }
+    }
+
+    return { text: 'Use /fluxo, /fluxo rodar <nome> [parâmetros], /fluxo conferir <nome>, /fluxo parar ou /fluxo retomar.' }
   })
 
   on('command.run', { command: 'meta' }, async ($, e) => {
@@ -568,12 +825,17 @@ export const register: Register = on => {
 
   on('session.stop', async ($, e, next) => {
     await parar($, 'você apertou Stop')
+    semEspera($, pararFluxo($, 'você apertou Stop'))
 
     return next(e)
   })
 
   on('session.end', async ($, e, next) => {
-    await Promise.allSettled([encerrarRepl($, e.sessionId), parar($, 'a sessão terminou')])
+    await Promise.allSettled([
+      encerrarRepl($, e.sessionId),
+      parar($, 'a sessão terminou'),
+      pararFluxo($, 'a sessão terminou'),
+    ])
 
     return next(e)
   })
@@ -584,6 +846,7 @@ export const register: Register = on => {
     const lista = await read($, portoes)
     const a = await read($, autonomo)
     const ligado = a !== null && a.fase !== 'parado'
+    const f = await read($, fluxo)
 
     return (
       <Box flexDirection="column">
@@ -603,6 +866,19 @@ export const register: Register = on => {
         <Text dimColor={!ligado}>{andamento(a)}</Text>
         {ligado && (
           <Button key="parar" label="Parar" onPress={async () => void (await parar($, 'você mandou parar'))} />
+        )}
+        <Text> </Text>
+        <Text bold>Fluxo</Text>
+        <Text dimColor={!ativo(f)}>{f ? tituloFluxo(f.visao) : 'Nenhum. Veja os que existem com /fluxo.'}</Text>
+        {(f ? etapas(f.visao) : []).map(linha => (
+          <Text>{linha}</Text>
+        ))}
+        {ativo(f) && (
+          <Button
+            key="parar-fluxo"
+            label="Parar o fluxo"
+            onPress={async () => void (await pararFluxo($, 'você mandou parar'))}
+          />
         )}
       </Box>
     )

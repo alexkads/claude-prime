@@ -4,3 +4,4 @@ __pycache__/
 
 # Tipos que o Claude Code gera ao carregar o mod
 .claude-plugin/types/
+target/

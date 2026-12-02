@@ -1,6 +1,6 @@
 {
   "name": "prime",
-  "version": "0.2.0",
-  "description": "Trabalha como o Prime Agent: REPL Python persistente, meta que só fecha com prova e modo autônomo com portões e limites.",
+  "version": "0.3.0",
+  "description": "Trabalha como o Prime Agent: REPL Python persistente, meta que só fecha com prova, modo autônomo com portões e limites, e fluxos de subagentes em etapas.",
   "types": "./types/index.d.ts"
 }

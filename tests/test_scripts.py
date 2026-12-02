@@ -189,5 +189,34 @@ class Portao(unittest.TestCase):
         esperar(lambda: not vivo(int(r["saida"].split()[0])))
 
 
+class Etapa(unittest.TestCase):
+    def rodar(self, corpo, limite=20, **entradas):
+        with tempfile.TemporaryDirectory() as pasta:
+            arquivo = os.path.join(pasta, "no.py")
+            with open(arquivo, "w") as f:
+                f.write(f"import os, subprocess, time\ndef f(e):\n    {corpo}\n")
+            pid = os.path.join(pasta, "pid")
+            r = chamar("etapa.py", arquivo=arquivo, funcao="f", entradas=entradas, pasta=pasta, pid=pid, limite=limite)
+            self.assertFalse(os.path.exists(pid))
+            return r
+
+    def test_devolve_o_dict_e_ignora_o_que_imprime(self):
+        self.assertEqual(self.rodar("print('x'); return {'n': e['a'] + 1}", a=1), {"valores": {"n": 2}})
+
+    def test_erros_chegam_como_texto(self):
+        self.assertEqual(self.rodar("raise ValueError('sem base')"), {"erro": "ValueError: sem base"})
+        self.assertIn("JSON", self.rodar("return {'n': object()}")["erro"])
+        self.assertIn("saiu com 3", self.rodar("os._exit(3)")["erro"])
+
+    def test_o_limite_mata_tudo(self):
+        with tempfile.TemporaryDirectory() as pasta:
+            visto = os.path.join(pasta, "filho")
+            corpo = "open(e['v'], 'w').write(str(subprocess.Popen(['sleep', '60']).pid)); time.sleep(60)"
+            self.assertTrue(self.rodar(corpo, limite=1, v=visto)["tempo"])
+            with open(visto) as f:
+                filho = int(f.read())
+            esperar(lambda: not vivo(filho))
+
+
 if __name__ == "__main__":
     unittest.main()

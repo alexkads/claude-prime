@@ -277,3 +277,94 @@ test('o painel mostra tudo e o botão para o autônomo', async ($, on) => {
   await fimDoTurno($, relogio)
   expect(enviados).toHaveLength(1)
 })
+
+const etapa = (andamento: string) => ({ id: 'um', andamento, vezes: 1, prontos: 0, itens: 1 })
+const passo = (situacao: string, resto: Record<string, unknown> = {}) => ({
+  acoes: [],
+  recusa: null,
+  prazo: null,
+  aviso: null,
+  visao: { fluxo: 'teste', situacao, motivo: '', etapas: [etapa(situacao === 'rodando' ? 'rodando' : 'feito')] },
+  ...resto,
+})
+
+test('um fluxo inicia o subagente, confere a entrega e avisa no fim', async ($, on) => {
+  const eventos: Record<string, unknown>[] = []
+  const { enviados, relogio } = motor(on, c => {
+    if (c.pedido.op === 'iniciar') {
+      return {
+        ...passo('rodando'),
+        execucao: '/dados/1',
+        acoes: [{ tipo: 'agente', chave: '0.0.1', descricao: 'teste: um', modelo: 'haiku', prompt: 'Faça.' }],
+      }
+    }
+
+    const evento = c.pedido.evento as Record<string, unknown>
+    eventos.push(evento)
+
+    if (evento.tipo === 'entregar') {
+      return passo('rodando', { recusa: (evento.valores as { n: unknown }).n === 1 ? null : 'n: não é um número' })
+    }
+
+    return evento.tipo === 'fim' ? passo('concluido', { aviso: '[Fluxo teste concluído]' }) : passo('rodando')
+  })
+  const pedidos: unknown[] = []
+  on('agent.spawn', (_, e) => {
+    pedidos.push([e.prompt, e.model])
+
+    return { model: 'haiku' }
+  })
+  // Só o Claude Code de verdade dá o id do subagente. Aqui ele entra pela leitura do estado.
+  on('state.get', { key: 'fluxo' }, async (_, e, next) => {
+    const r = await next(e)
+    const lido = r.value as { value?: { value?: object | null } }
+    const f = lido.value?.value
+
+    return f ? ({ ...r, value: { ...lido, value: { ...lido.value, value: { ...f, agentes: ['a1'] } } } } as never) : r
+  })
+  on('agent.report', (_, e) => ({ text: e.text }))
+
+  expect(JSON.stringify(await comando($, 'fluxo', 'rodar teste'))).toContain('começou')
+  expect(pedidos).toEqual([['Faça.', 'haiku']])
+  expect(JSON.stringify(await comando($, 'fluxo', 'rodar teste'))).toContain('/fluxo parar')
+
+  const entregar = (agentId: string | undefined, n: unknown) =>
+    $.tool.call({ tool: 'mcp__prime__entregar', agentId, valores: { n } } as never)
+  expect(await entregar('a1', 'x')).toHaveProperty('text', 'n: não é um número')
+  expect(JSON.stringify(await entregar('a1', 1))).toContain('Entregue')
+  expect(await entregar('outro', 1)).toHaveProperty('isError', true)
+  expect(await entregar(undefined, 1)).toHaveProperty('isError', true)
+
+  const relato = { subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'ok' }
+  expect(await $.agent.report({ ...relato, agentId: 'outro' } as never)).toHaveProperty('text', 'ok')
+  expect(await $.agent.report({ ...relato, agentId: 'a1' } as never)).toHaveProperty('consumed')
+  await relogio.settle()
+  await relogio.advance(1)
+  expect(eventos.map(e => e.tipo)).toEqual(['resultado', 'entregar', 'entregar', 'fim'])
+  expect(enviados).toEqual(['[Fluxo teste concluído]'])
+})
+
+test('só o usuário roda um fluxo, e parar cancela o subagente', async ($, on) => {
+  motor(on, c =>
+    c.pedido.op === 'iniciar'
+      ? { ...passo('rodando'), execucao: '/dados/1' }
+      : passo('parado', { acoes: [{ tipo: 'cancelar', agente: 'a1' }] }),
+  )
+  const cancelados: unknown[] = []
+  on('tool.call', { tool: 'TaskStop' }, (_, e) => {
+    cancelados.push(e.task_id)
+
+    return { result: 'ok' } as never
+  })
+  const negado = await $.command.run({
+    command: 'fluxo',
+    args: 'rodar teste',
+    origin: { kind: 'plugin', plugin: 'x' } as never,
+    presentation: TELA,
+  })
+  expect(JSON.stringify(negado)).toContain('Só o usuário')
+  await comando($, 'fluxo', 'rodar teste')
+  expect(JSON.stringify(await comando($, 'fluxo', 'parar'))).toContain('Fluxo parado')
+  expect(cancelados).toEqual(['a1'])
+  expect(JSON.stringify(await comando($, 'fluxo', 'parar'))).toContain('Nenhum fluxo')
+})

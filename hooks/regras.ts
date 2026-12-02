@@ -1,4 +1,4 @@
-import type { Autonomo, Aviso, Limites, Meta, Portao } from '../types'
+import type { Autonomo, Aviso, Fluxo, Limites, Meta, Portao, Visao } from '../types'
 
 export const LIMITES: Limites = { rodadas: 3, turnos: 12, minutos: 30, tokens: 80_000 }
 export const NOVAS_TENTATIVAS = 3
@@ -8,7 +8,8 @@ export const INSTRUCOES = `# Modo Prime (mod do usuário)
 - Dentro dele, \`p = bash("comando")\` roda em segundo plano; depois use \`p.codigo\`, \`p.saida\`, \`p.esperar(segundos)\` e \`p.parar()\`. Se ele terminar sem você ter visto o resultado, um aviso chega sozinho quando o seu turno acabar: não fique conferindo em laço. Subagente não recebe aviso e precisa usar \`p.esperar()\`.
 - Python orquestra; o projeto roda no ambiente dele (cargo, pnpm, uv). Não instale dependência no REPL só para importar o projeto.
 - A meta é criada só pelo usuário, com /meta. \`mcp__prime__meta\` mostra a meta e os portões, e a fecha. Feche só depois de conferir o estado atual contra cada requisito, com prova executada agora. Progresso parcial, lembrança de teste antigo ou limite esgotado não é conclusão.
-- Os portões são comandos do usuário que dizem se o trabalho terminou. Nunca enfraqueça um teste, um lint ou o próprio portão para ele passar.`
+- Os portões são comandos do usuário que dizem se o trabalho terminou. Nunca enfraqueça um teste, um lint ou o próprio portão para ele passar.
+- Um fluxo (/fluxo) roda subagentes em etapas, em segundo plano. Só o usuário começa, para e retoma. O resultado chega sozinho: não fique conferindo. \`mcp__prime__entregar\` é só dos subagentes do fluxo.`
 
 export type Pedido = { tarefa: string; limites: Limites } | { erro: string }
 
@@ -132,4 +133,23 @@ export function andamento(a: Autonomo | null): string {
   }
 
   return `${a.fase}, rodada ${a.rodadas} de ${a.limites.rodadas}, ${a.turnos} de ${a.limites.turnos} turnos, ${a.tokens} de ${a.limites.tokens} tokens`
+}
+
+const SINAIS = { espera: '·', fila: '·', rodando: '▶', feito: '✓', falhou: '✗', parado: '■' } as const
+
+export function etapas(visao: Visao): string[] {
+  return visao.etapas.map(e => {
+    const itens = e.itens > 1 ? ` ${e.prontos} de ${e.itens}` : ''
+    const vezes = e.vezes > 1 ? ` (${e.vezes}ª vez)` : ''
+
+    return `${SINAIS[e.andamento]} ${e.id}${itens}${vezes}`
+  })
+}
+
+export function tituloFluxo({ fluxo, situacao, motivo }: Visao): string {
+  return `${fluxo}: ${situacao}${motivo && ` (${motivo})`}`
+}
+
+export function ativo(f: Fluxo | null): f is Fluxo {
+  return f?.visao.situacao === 'rodando' || f?.visao.situacao === 'pausado'
 }
