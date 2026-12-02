@@ -3,10 +3,11 @@ import type { EngineInterface, PromptOrigin, Register, Timer, TurnUsage } from '
 
 import { CHOICES, LANGUAGES, detect, languageOf } from './languages'
 import type { Choice, Messages } from './languages'
-import type { Approval, Autonomous, CardBody, Evidence, Gate, Notice, View } from '../types'
+import type { Approval, Autonomous, CardBody, Evidence, Gate, Notice, Objective, View } from '../types'
 import {
   GATE_MINUTES,
   INSTRUCTIONS,
+  MAX_OBJECTIVE,
   RETRIES,
   bandText,
   cellLine,
@@ -20,9 +21,11 @@ import {
   isActive,
   isRefusal,
   noticesText,
+  openedSession,
   parseGate,
   parseRequest,
   progress,
+  savedSession,
   steps,
   summary,
 } from './rules'
@@ -97,6 +100,20 @@ let m: Messages = LANGUAGES.en
 const LANGUAGE_KEY = 'language'
 const LINE_KEY = 'line'
 
+/** Before the id of a session, where its objective and gates are kept. Only the mod writes there. */
+const SESSION_KEY = 'session:'
+/** Sessions kept; beyond them, the ones saved longest ago are left out. */
+const MAX_SESSIONS = 100
+
+/** The gate that is running, whose last result no longer counts in what is saved. */
+let checking: string | null = null
+
+/** The last save worked. When it stops working the person hears it once, and not at every gate. */
+let isSaving = true
+
+/** The session whose objective and gates were already looked for. After /clear or /resume it is another one. */
+let opened: { session: string; work: Promise<void> } | undefined
+
 /** The person closed the line above the prompt. */
 let isLineClosed = false
 
@@ -117,6 +134,102 @@ const inGateOrder = inOrder()
 
 /** One flow event at a time: each one reads and writes the same state file. */
 const enqueue = inOrder()
+
+/** One save at a time, so that the last one is the one that stays. */
+const inSaveOrder = inOrder()
+
+async function changeObjective($: EngineInterface, change: (o: Objective | null) => Objective | null): Promise<void> {
+  await update($, objective, change)
+  await save($)
+}
+
+async function changeGates($: EngineInterface, change: (list: Gate[]) => Gate[]): Promise<void> {
+  await update($, gates, change)
+  await save($)
+}
+
+/**
+ * Keeps the objective and the gates for when this session opens again: the values of the session go away with
+ * its process. At every change, because a process that is killed has no last moment to save.
+ */
+function save($: EngineInterface): Promise<void> {
+  return inSaveOrder(async () => {
+    const session = await $.session.id()
+    const key = SESSION_KEY + session
+
+    try {
+      const saved = savedSession(await read($, objective), await read($, gates), checking, await $.clock.now())
+
+      if ((await $.session.id()) !== session) {
+        // A /clear in the middle: those were the values of another session.
+        return
+      }
+
+      if (saved) {
+        await $.store.set(key, saved)
+        await forgetOldSessions($, key).catch(() => undefined)
+      } else {
+        await $.store.delete(key)
+      }
+
+      isSaving = true
+    } catch (error) {
+      // The copy from before would bring back what the person has removed.
+      await $.store.delete(key).catch(() => undefined)
+
+      if (isSaving) {
+        isSaving = false
+        $.ui.toast(m.saved.failed(messageOf(error)))
+      }
+    }
+  })
+}
+
+/** All sessions share one file, which has a limit. */
+async function forgetOldSessions($: EngineInterface, current: string): Promise<void> {
+  const keys = (await $.store.keys()).filter(k => k.startsWith(SESSION_KEY) && k !== current)
+
+  if (keys.length < MAX_SESSIONS) {
+    return
+  }
+
+  const dated = await Promise.all(
+    keys.map(async key => ({ key, at: Number(((await $.store.get(key)) as { at?: unknown } | null | undefined)?.at) || 0 })),
+  )
+
+  for (const { key } of dated.sort((a, b) => b.at - a.at).slice(MAX_SESSIONS - 1)) {
+    await $.store.delete(key)
+  }
+}
+
+/**
+ * Brings back the objective and the gates of this session, once. Nothing runs because of it: autonomous mode is
+ * never saved, and a gate only runs when somebody asks.
+ */
+async function restore($: EngineInterface): Promise<void> {
+  const session = await $.session.id()
+
+  if (opened?.session !== session) {
+    opened = { session, work: bringBack($, session) }
+  }
+
+  await opened.work
+}
+
+async function bringBack($: EngineInterface, session: string): Promise<void> {
+  // The mod was only loaded again: the values are still there, and they are newer.
+  if ((await read($, objective)) || (await read($, gates)).length > 0) {
+    return
+  }
+
+  const back = openedSession(await $.store.get(SESSION_KEY + session).catch(() => undefined))
+
+  if (back.objective || back.gates.length > 0) {
+    await update($, objective, () => back.objective)
+    await changeGates($, () => back.gates)
+    $.ui.toast(m.saved.back(back.objective !== null, back.gates.length))
+  }
+}
 
 async function python<T>($: EngineInterface, args: string[], request: unknown, seconds: number): Promise<T> {
   const script = `${$.plugin.root}/scripts/${args[0]}`
@@ -297,7 +410,13 @@ async function backgroundEnded($: EngineInterface): Promise<void> {
  * Only the end of an autonomous turn counts a failure as an attempt.
  */
 function checkGates($: EngineInterface, options: { counts?: boolean; again?: boolean } = {}): Promise<Gate | undefined> {
-  return inGateOrder(() => runGates($, options).finally(() => update($, running, () => null)))
+  return inGateOrder(() =>
+    runGates($, options).finally(() => {
+      checking = null
+
+      return update($, running, () => null)
+    }),
+  )
 }
 
 async function runGates(
@@ -310,9 +429,12 @@ async function runGates(
     // A gate that failed always runs again: what was fixed may be outside Git (.env, a database, node_modules).
     const previous = passed === true && !again ? fingerprint : null
     await update($, running, () => command)
+    checking = command
+    await save($)
     const r = await runGate($, { command, cwd, timeout: minutes * 60, previous })
     let updated: Gate | undefined
-    await update($, gates, list =>
+    checking = null
+    await changeGates($, list =>
       list.map(g => {
         if (g.command !== command) {
           return g
@@ -875,6 +997,7 @@ export const register: Register = on => {
     $.ui.invalidate('ui.render')
 
     await update($, running, () => null)
+    await restore($)
     recovered = recoverFlow($)
     detach($, recovered)
 
@@ -929,6 +1052,7 @@ export const register: Register = on => {
 
   on('tool.run', { tool: 'mcp__prime__objective' }, async ($, e) => {
     const { action, evidence = [] } = e as unknown as { action: string; evidence?: Evidence[] }
+    await restore($)
 
     if (action !== 'complete') {
       return { result: await showAll($) }
@@ -952,7 +1076,7 @@ export const register: Register = on => {
       return { deny: `The objective stays open: the gate did not run. ${messageOf(error)}` }
     }
 
-    await update($, objective, o => (o?.status === 'active' ? { ...o, status: 'completed' as const, evidence } : o))
+    await changeObjective($, o => (o?.status === 'active' ? { ...o, status: 'completed' as const, evidence } : o))
     justClosed = true
 
     return { result: 'Objective completed.' }
@@ -1057,6 +1181,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'objective' }, async ($, e) => {
     const text = e.args.trim()
+    await restore($)
 
     if (!text) {
       return { text: await showAll($) }
@@ -1067,7 +1192,7 @@ export const register: Register = on => {
     }
 
     if (text === 'clear') {
-      await update($, objective, () => null)
+      await changeObjective($, () => null)
 
       return { text: m.objective.cleared }
     }
@@ -1075,7 +1200,7 @@ export const register: Register = on => {
     if (text === 'pause' || text === 'resume') {
       const [from, to] = text === 'pause' ? (['active', 'paused'] as const) : (['paused', 'active'] as const)
       let changed = false
-      await update($, objective, o => {
+      await changeObjective($, o => {
         changed = o?.status === from
 
         return o && changed ? { ...o, status: to } : o
@@ -1084,17 +1209,18 @@ export const register: Register = on => {
       return { text: changed ? m.objective.changed(to) : m.objective.notThere(from) }
     }
 
-    if (text.length > 4000) {
+    if (text.length > MAX_OBJECTIVE) {
       return { text: m.objective.tooLong }
     }
 
-    await update($, objective, () => ({ text, status: 'active' as const, evidence: [] }))
+    await changeObjective($, () => ({ text, status: 'active' as const, evidence: [] }))
 
     return { text: m.objective.set(text) }
   })
 
   on('command.run', { command: 'gate' }, async ($, e) => {
     const command = e.args.trim()
+    await restore($)
 
     if (!command) {
       return { text: await showAll($) }
@@ -1105,7 +1231,7 @@ export const register: Register = on => {
     }
 
     if (command === 'clear') {
-      await update($, gates, () => [])
+      await changeGates($, () => [])
 
       return { text: m.gates.cleared }
     }
@@ -1119,7 +1245,7 @@ export const register: Register = on => {
         return { text: `${m.gates.notThere(number)}\n${await showAll($)}` }
       }
 
-      await update($, gates, list => list.filter(g => g.command !== chosen.command))
+      await changeGates($, list => list.filter(g => g.command !== chosen.command))
 
       return { text: m.gates.removed(chosen.command) }
     }
@@ -1144,7 +1270,7 @@ export const register: Register = on => {
       return { text: request.error }
     }
 
-    await update($, gates, list => [
+    await changeGates($, list => [
       ...list.filter(g => g.command !== request.command),
       { ...request, passed: null, failures: 0, output: '', fingerprint: null },
     ])
@@ -1167,6 +1293,7 @@ export const register: Register = on => {
       return { text: request.error }
     }
 
+    await restore($)
     const current = await read($, autonomous)
 
     if (current && current.phase !== 'stopped') {
@@ -1232,15 +1359,19 @@ export const register: Register = on => {
       return { text: m.prime.reset }
     }
 
+    await restore($)
     await $.ui.open({ id: PANE, title: 'Prime' })
 
     return { text: await showAll($) }
   })
 
-  on('prompt.submit', ($, e, next) => {
+  on('prompt.submit', async ($, e, next) => {
     if (e.origin?.kind !== 'plugin') {
       messages += 1
     }
+
+    // A conversation picked in /resume has no session.start: it begins here, or in the first command.
+    await restore($)
 
     return next(e)
   })

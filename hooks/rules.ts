@@ -5,6 +5,9 @@ export const LIMITS: Limits = { rounds: 3, turns: 12, minutes: 30, tokens: 80_00
 export const RETRIES = 3
 export const GATE_MINUTES = 5
 const MAX_GATE_MINUTES = 120
+export const MAX_OBJECTIVE = 4000
+/** Evidence longer than this does not go in the copy of a session: every session shares one file of 4 MiB. */
+const MAX_EVIDENCE = 20_000
 
 export const INSTRUCTIONS = `# Prime mode (a mod the user installed)
 - \`mcp__prime__python\` is a persistent Python REPL: variables, imports and functions stay between calls. Use it for broad searches, large logs or JSON, and for crossing many files: keep the data in a variable and print only the conclusion. Reading, editing or a simple command stays in the normal tools.
@@ -60,6 +63,109 @@ export function parseGate(m: Messages, text: string): { command: string; minutes
   }
 
   return command ? { command, minutes } : { error: m.gates.noCommand }
+}
+
+/**
+ * What is kept of a session for when it opens again in another process. Autonomous mode is not here, and it
+ * must not be: opening a session starts nothing. The output of a gate may have a secret, so it is not here either.
+ */
+export type SavedSession = {
+  format: 1
+  /** When it was saved, to leave out the oldest ones. */
+  at: number
+  objective: Objective | null
+  gates: Pick<Gate, 'command' | 'minutes' | 'passed'>[]
+}
+
+/** Nothing when there is nothing to keep. `checking` is the gate that is running: its last result no longer counts. */
+export function savedSession(
+  objective: Objective | null,
+  gates: readonly Gate[],
+  checking: string | null,
+  at: number,
+): SavedSession | null {
+  if (!objective && gates.length === 0) {
+    return null
+  }
+
+  const isLong = objective !== null && JSON.stringify(objective.evidence).length > MAX_EVIDENCE
+
+  return {
+    format: 1,
+    at,
+    objective: isLong ? { ...objective, evidence: [] } : objective,
+    gates: gates.map(({ command, minutes, passed }) => ({
+      command,
+      ...(minutes === undefined ? {} : { minutes }),
+      passed: command === checking ? null : passed,
+    })),
+  }
+}
+
+/**
+ * Reads what was saved, which may be from another version or damaged: what is not exactly as `/objective` and
+ * `/gate` would have left it stays out. A gate comes back without the digest of the files, so it runs again.
+ */
+export function openedSession(saved: unknown): { objective: Objective | null; gates: Gate[] } {
+  if (!isRecord(saved) || saved.format !== 1) {
+    return { objective: null, gates: [] }
+  }
+
+  const gates = new Map<string, Gate>()
+
+  for (const gate of Array.isArray(saved.gates) ? saved.gates.map(openedGate) : []) {
+    if (gate && !gates.has(gate.command)) {
+      gates.set(gate.command, gate)
+    }
+  }
+
+  return { objective: openedObjective(saved.objective), gates: [...gates.values()] }
+}
+
+function openedObjective(saved: unknown): Objective | null {
+  if (!isRecord(saved)) {
+    return null
+  }
+
+  const { text, status, evidence } = saved
+  const isStatus = status === 'active' || status === 'paused' || status === 'completed'
+
+  if (!isText(text) || text.length > MAX_OBJECTIVE || !isStatus || !Array.isArray(evidence)) {
+    return null
+  }
+
+  return {
+    text,
+    status,
+    evidence: evidence.flatMap(x =>
+      isRecord(x) && isText(x.requirement) && isText(x.proof) ? [{ requirement: x.requirement, proof: x.proof }] : [],
+    ),
+  }
+}
+
+function openedGate(saved: unknown): Gate | null {
+  if (!isRecord(saved)) {
+    return null
+  }
+
+  const { command, minutes, passed } = saved
+  const isMinutes =
+    minutes === undefined ||
+    (typeof minutes === 'number' && Number.isInteger(minutes) && minutes >= 1 && minutes <= MAX_GATE_MINUTES)
+
+  if (!isText(command) || !isMinutes || (passed !== null && typeof passed !== 'boolean')) {
+    return null
+  }
+
+  return { command, ...(minutes === undefined ? {} : { minutes }), passed, failures: 0, output: '', fingerprint: null }
+}
+
+function isRecord(x: unknown): x is Record<string, unknown> {
+  return typeof x === 'object' && x !== null && !Array.isArray(x)
+}
+
+function isText(x: unknown): x is string {
+  return typeof x === 'string' && x.trim() !== ''
 }
 
 export function exhaustedLimit(m: Messages, a: Autonomous, now: number): string | null {

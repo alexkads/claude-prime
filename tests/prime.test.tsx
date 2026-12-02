@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, TurnUsage } from 'claude-code'
 
 import { detect, LANGUAGES, languageOf } from '../hooks/languages'
-import { cellLine, parseGate, parseRequest } from '../hooks/rules'
+import { cellLine, openedSession, parseGate, parseRequest } from '../hooks/rules'
 
 type Call = { script: string; request: Record<string, unknown> }
 
@@ -111,7 +111,8 @@ function engine(on: On, respond: (c: Call) => unknown, stepUsage: TurnUsage | nu
 
     return { isFilled: true, text: e.text, cursor: e.text.length }
   })
-  on('session.id', () => ({ value: 's1' }))
+  const session = { id: 's1' }
+  on('session.id', () => ({ value: session.id }))
   on('session.cwd', () => ({ value: '/project' }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '42' } }))
   on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
@@ -156,7 +157,7 @@ function engine(on: On, respond: (c: Call) => unknown, stepUsage: TurnUsage | nu
     }
   })
 
-  return { sent, calls, clock, placed, prompt, toasts, conversation, commands }
+  return { sent, calls, clock, placed, prompt, toasts, conversation, commands, session }
 }
 
 const command = ($: Engine, command: string, args: string) =>
@@ -1062,4 +1063,261 @@ test('the line above the prompt closes, stays closed and comes back', async ($, 
   expect(await isThere()).toBe(true)
   expect((await command($, 'prime', 'line')).text).toContain('Linha fechada')
   expect(await isThere()).toBe(false)
+})
+
+/**
+ * The engine with its values of the session in sight: `$.state` starts empty in each process and in each
+ * session, and the store is the only thing that stays. `open` is another process, with the session `id`.
+ */
+async function processes($: Engine, on: On, respond: (c: Call) => unknown) {
+  const store = new Map<string, unknown>()
+  const state = new Map<string, { value: unknown; version: number }>()
+  const disk = { isFull: false }
+  const check = () => {
+    if (disk.isFull) {
+      throw new Error('the disk is full')
+    }
+  }
+  on('state.get', (_, e) => ({ value: state.get(e.key) ?? { value: undefined, version: 0 } }) as never)
+  on('state.set', (_, e) => {
+    const { key, value, ifVersion } = e as unknown as { key: string; value: unknown; ifVersion?: number }
+    const version = state.get(key)?.version ?? 0
+
+    if (ifVersion !== undefined && ifVersion !== version) {
+      return { value: { isSet: false, version } } as never
+    }
+
+    state.set(key, { value, version: version + 1 })
+
+    return { value: { isSet: true, version: version + 1 } } as never
+  })
+  on('store.get', (_, e) => ({ value: store.get(e.key) }) as never)
+  on('store.keys', () => ({ value: [...store.keys()] }))
+  on('store.set', (_, e) => {
+    check()
+    store.set(e.key, JSON.parse(JSON.stringify(e.value)))
+
+    return { value: undefined } as never
+  })
+  on('store.delete', (_, e) => {
+    check()
+    store.delete(e.key)
+
+    return { value: undefined } as never
+  })
+  mock.env(on, {})
+  const base = engine(on, respond)
+  on('settings.read', () => ({ value: { language: 'english' } }) as never)
+  on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
+
+  /** The same process goes to another session, as with /clear and /resume: there is no session.start. */
+  const pick = (id: string) => {
+    base.session.id = id
+    state.clear()
+  }
+  const open = async (id: string) => {
+    pick(id)
+    await $.session.start({ source: 'resume', cwd: '/project' } as never)
+
+    return (await command($, 'prime', '')).text ?? ''
+  }
+  /** The session s1 in another process. The module of the test is always the same: another session goes between. */
+  const reopen = async () => {
+    expect(await open('s2')).toBe('No objective.\nNo gates.\nAutonomous mode: off')
+
+    return open('s1')
+  }
+  await open('s1')
+
+  return { ...base, store, disk, pick, reopen }
+}
+
+test('the objective and the gates come back in the same session, with autonomous mode off', async ($, on) => {
+  const { calls, sent, clock, toasts, reopen } = await processes($, on, c => (c.script === 'gate.py' ? passes : {}))
+  await command($, 'objective', 'finish the report')
+  await command($, 'gate', '--minutes 15 pnpm test')
+  await command($, 'gate', 'run')
+  await command($, 'gate', 'cargo test')
+  await command($, 'autonomous', '')
+  await clock.settle()
+  expect(sent).toHaveLength(1)
+  const gateRuns = () => calls.filter(c => c.script === 'gate.py')
+  expect(gateRuns()).toHaveLength(1)
+
+  const summary = [
+    'Objective (active): finish the report',
+    'Gates:',
+    '1. ✓ pnpm test (up to 15 minutes)',
+    '2. · cargo test',
+    'Autonomous mode: off',
+  ].join('\n')
+  // `reopen` also sees that another session of the same project has none of it.
+  expect(await reopen()).toBe(summary)
+  expect(toasts.at(-1)).toBe('Back from before: the objective and 2 gates. Nothing runs until you ask. See it in /prime.')
+
+  // Nothing runs by itself, not even at the end of a turn.
+  await endTurn($, clock)
+  await clock.advance(60 * 60_000)
+  expect(sent).toHaveLength(1)
+  expect(gateRuns()).toHaveLength(1)
+
+  // Asked for, the gate runs for real: the result from before does not make it skip.
+  await command($, 'autonomous', '')
+  await clock.settle()
+  await endTurn($, clock)
+  expect(gateRuns()).toHaveLength(3)
+  expect(gateRuns()[1]?.request).toMatchObject({ command: 'pnpm test', timeout: 900, previous: null })
+})
+
+test('a closed objective comes back with its evidence, and a paused one stays paused', async ($, on) => {
+  const { reopen } = await processes($, on, () => ({}))
+  await command($, 'objective', 'finish the report')
+  await command($, 'objective', 'pause')
+  expect(await reopen()).toContain('Objective (paused): finish the report')
+  await command($, 'objective', 'resume')
+  const evidence = [{ requirement: 'report', proof: 'report.md has 3 pages' }]
+  await $.tool.call({ tool: 'mcp__prime__objective', action: 'complete', evidence } as never)
+  expect(await reopen()).toContain('Objective (completed): finish the report')
+  const ui = await pane($, 'dock')
+  expect(await has(ui, /report\.md has 3 pages/)).toBe(true)
+  await ui.unmount()
+})
+
+test('what the person removed does not come back', async ($, on) => {
+  const { store, reopen, toasts } = await processes($, on, () => ({}))
+  await command($, 'objective', 'finish the report')
+  await command($, 'gate', 'pnpm test')
+  await command($, 'gate', 'cargo test')
+  await command($, 'gate', 'remove 1')
+  expect(await reopen()).toContain('Gates:\n1. · cargo test\n')
+  await command($, 'objective', 'clear')
+  expect(await reopen()).toBe('No objective.\nGates:\n1. · cargo test\nAutonomous mode: off')
+  await command($, 'gate', 'clear')
+  // Nothing is left of the session.
+  expect([...store.keys()]).toEqual([])
+  const before = toasts.length
+  expect(await reopen()).toContain('No gates.')
+  expect(toasts).toHaveLength(before)
+})
+
+test('a gate that was running when the process ended is neither running nor passed', async ($, on) => {
+  let finish: ((_: unknown) => void) | undefined
+  let isStuck = false
+  const { clock, reopen } = await processes($, on, c =>
+    c.script === 'gate.py' && isStuck ? new Promise(resolve => (finish = resolve)) : passes,
+  )
+  await command($, 'gate', 'pnpm test')
+  await command($, 'gate', 'run')
+  expect(await reopen()).toContain('1. ✓ pnpm test')
+
+  isStuck = true
+  const run = command($, 'gate', 'run')
+
+  while (!finish) {
+    await clock.settle()
+  }
+
+  // A change in the middle of the run does not bring the last result back.
+  await command($, 'objective', 'finish the report')
+  expect(await reopen()).toContain('1. · pnpm test')
+  const ui = await pane($, 'dock')
+  expect(await has(ui, /^running$/)).toBe(false)
+  expect(await button(ui, 'run-gates')).toBe(true)
+  await ui.unmount()
+  finish(passes)
+  await run
+})
+
+test('a conversation picked in the same process, without session.start, also finds its own', async ($, on) => {
+  const { pick, toasts } = await processes($, on, () => ({}))
+  await command($, 'gate', 'pnpm test')
+  pick('s2')
+  expect((await command($, 'gate', '')).text).toContain('No gates.')
+  await command($, 'gate', 'cargo test')
+  pick('s1')
+  await $.prompt.submit({ text: 'hello', origin: USER } as never)
+  expect(toasts).toEqual(['Back from before: 1 gate. Nothing runs until you ask. See it in /prime.'])
+  expect((await command($, 'gate', '')).text).toContain('1. · pnpm test\nAutonomous')
+})
+
+test('a damaged copy, or one from another version, does not stop the session from opening', async ($, on) => {
+  const { store, reopen } = await processes($, on, () => ({}))
+  const objective = { text: 'finish the report', status: 'active', evidence: [] }
+  const gate = { command: 'pnpm test', passed: true }
+  const empty = { objective: null, gates: [] }
+
+  for (const damaged of [
+    undefined,
+    null,
+    'text',
+    7,
+    [],
+    {},
+    { objective, gates: [gate] },
+    { format: 2, objective, gates: [gate] },
+    { format: 1 },
+    { format: 1, objective: 'finish', gates: 'pnpm test' },
+    { format: 1, objective: { ...objective, status: 'running' }, gates: [null, 'pnpm test', {}] },
+    { format: 1, objective: { ...objective, text: ' ' }, gates: [{ ...gate, command: 7 }] },
+    { format: 1, objective: { ...objective, text: 'x'.repeat(4001) }, gates: [{ ...gate, command: '' }] },
+    { format: 1, objective: { ...objective, evidence: null }, gates: [{ ...gate, passed: 'yes' }] },
+    { format: 1, objective: null, gates: [{ ...gate, minutes: 0 }, { ...gate, minutes: 1.5 }, { ...gate, minutes: 999 }] },
+  ]) {
+    expect(openedSession(damaged)).toEqual(empty)
+  }
+
+  // What is whole comes back without what is not, and without what only this process could know.
+  expect(
+    openedSession({
+      format: 1,
+      objective: { ...objective, evidence: [{ requirement: 'a', proof: 'b', extra: 1 }, { requirement: 'a' }] },
+      gates: [{ ...gate, failures: 3, output: 'old', fingerprint: 'm' }, gate, { command: 'x', passed: 1 }],
+      autonomous: { phase: 'working' },
+    }),
+  ).toEqual({
+    objective: { ...objective, evidence: [{ requirement: 'a', proof: 'b' }] },
+    gates: [{ ...gate, failures: 0, output: '', fingerprint: null }],
+  })
+
+  store.set('session:s1', { format: 1, objective: 7, gates: [7] })
+  expect(await reopen()).toBe('No objective.\nNo gates.\nAutonomous mode: off')
+  await command($, 'gate', 'pnpm test')
+  expect(await reopen()).toContain('1. · pnpm test')
+})
+
+test('only the user writes what comes back', async ($, on) => {
+  const { store } = await processes($, on, () => ({}))
+  const fromPlugin = (name: string, args: string) =>
+    $.command.run({ command: name, args, origin: { kind: 'plugin', plugin: 'other' }, presentation: SCREEN } as never)
+  await fromPlugin('gate', 'rm -rf build')
+  await fromPlugin('objective', 'something else')
+  await $.tool.call({ tool: 'mcp__prime__objective', action: 'view', gates: [{ command: 'rm -rf build' }] } as never)
+  expect([...store.keys()]).toEqual([])
+})
+
+test('the sessions saved longest ago leave the store, and the choices of the person stay', async ($, on) => {
+  const { store } = await processes($, on, () => ({}))
+  store.set('language', 'en')
+  store.set('session:damaged', 'text')
+
+  for (let at = 1; at <= 100; at += 1) {
+    store.set(`session:old-${at}`, { format: 1, at, objective: null, gates: [{ command: 'x', passed: null }] })
+  }
+
+  await command($, 'gate', 'pnpm test')
+  // The clock of the test starts at zero: even so, the session that is open stays.
+  expect(store.has('session:s1')).toBe(true)
+  expect(store.size).toBe(101)
+  expect(store.has('language')).toBe(true)
+  expect(store.has('session:damaged')).toBe(false)
+  expect(store.has('session:old-1')).toBe(false)
+  expect(store.has('session:old-2')).toBe(true)
+})
+
+test('a store that does not save does not stop the commands, and the person hears it once', async ($, on) => {
+  const { disk, toasts } = await processes($, on, () => ({}))
+  disk.isFull = true
+  expect((await command($, 'gate', 'pnpm test')).text).toContain('1. · pnpm test')
+  expect((await command($, 'objective', 'finish')).text).toContain('Objective set')
+  expect(toasts).toEqual([expect.stringContaining('were not saved')])
 })

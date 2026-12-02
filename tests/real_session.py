@@ -118,6 +118,8 @@ def read(inputs):
 """,
 }
 WORK = "[ -f go ] || sleep 600\necho pineapple\n"
+# It writes that it ran, and takes as long as the file `hold` exists: it ends by itself when the folder is deleted.
+GATE = "echo x >> checked.txt\nwhile [ -f hold ]; do sleep 1; done\n"
 
 # How /flow says each status, in the languages of the mod.
 STATUS = {
@@ -125,6 +127,8 @@ STATUS = {
     "stopped": ("stopped", "parado", "detenido"),
     "completed": ("completed", "concluído", "completado"),
 }
+# How /prime says that autonomous mode is off.
+OFF = ("off", "desligado", "apagado")
 
 
 class Failure(Exception):
@@ -170,11 +174,14 @@ class Session:
             if accepts(event):
                 return event
 
-    def command(self, text):
-        """Sends a command of the mod and gives back its answer."""
+    def send(self, text):
         message = {"type": "user", "message": {"role": "user", "content": text}}
         self.process.stdin.write(json.dumps(message) + "\n")
         self.process.stdin.flush()
+
+    def command(self, text):
+        """Sends a command of the mod and gives back its answer."""
+        self.send(text)
         return self.wait("the answer of " + text,
                          lambda e: e["type"] == "result" and e.get("num_turns") == 0)["result"]
 
@@ -262,32 +269,77 @@ def failure_case(open_session, folder):
     s.expect("completed")
 
 
+def wait_for(file, text):
+    end = time.monotonic() + SECONDS
+    while not file.exists() or file.read_text() != text:
+        if time.monotonic() > end:
+            raise Failure("%s should have %r" % (file.name, text))
+        time.sleep(0.1)
+
+
 def reopen_case(open_session, folder):
-    """The session ends halfway: opened again, /flow resume runs only what was missing."""
+    """The session ends halfway: opened again, the objective and the gates are there, nothing runs by itself,
+    and /flow resume runs only what was missing."""
     for sign in (signal.SIGTERM, signal.SIGKILL):
-        for name in ("counted.txt", "go"):
+        for name in ("counted.txt", "go", "checked.txt", "hold"):
             if (folder / name).exists():
                 (folder / name).unlink()
         s = open_session()
+        s.command("/objective write the report")
+        s.command("/gate true")
+        s.command("/gate --minutes 15 sh gate.sh")
+        s.command("/gate false")
+        s.command("/gate remove 3")
+        s.command("/gate run")
         s.command("/flow approve slow")
         s.command("/flow run slow")
         s.started()
+        s.command("/autonomous")
+        (folder / "hold").touch()
+        s.send("/gate run")
+        wait_for(folder / "checked.txt", "x\nx\n")
         s.end(sign)
+        (folder / "hold").unlink()
+
+        other = open_session()
+        answer = other.command("/prime")
+        if "report" in answer or "gate.sh" in answer:
+            raise Failure("another session has what is of the first: " + answer)
+        other.end()
+
         s = open_session("--resume", s.id)
         s.expect("paused")
+        lines = s.command("/prime").splitlines()
+        gates = [line for line in lines if line[:1].isdigit()]
+        # The gate that was running when the session ended has no result.
+        if (not lines[0].endswith(": write the report") or len(gates) != 2 or gates[0] != "1. ✓ true"
+                or not gates[1].startswith("2. · sh gate.sh (") or not lines[-1].endswith(OFF)):
+            raise Failure("/prime in the session opened again said: " + "\n".join(lines))
+        if (folder / "checked.txt").read_text() != "x\nx\n":
+            raise Failure("a gate ran by itself")
+        s.command("/objective clear")
+        s.command("/gate clear")
         (folder / "go").touch()
         s.command("/flow resume")
         s.told("pineapple")
         s.expect("completed")
         if (folder / "counted.txt").read_text() != "x":
             raise Failure("the first step ran again")
+        s.end()
+        s = open_session("--resume", s.id)
+        answer = s.command("/prime")
+        if "report" in answer or "gate.sh" in answer:
+            raise Failure("what was removed came back: " + answer)
+        s.end()
 
 
 CASES = {"sum": sum_case, "slow": slow_case, "failure": failure_case, "reopen": reopen_case}
 
 
 def clean(folder):
-    """What the sessions of this folder left: conversations, runs and approvals."""
+    """What the sessions of this folder left: conversations, runs and approvals. The copy of the objective
+    and the gates is in a file shared with other sessions: `reopen` takes its own away with /objective clear and
+    /gate clear, and after a failure one stays there until newer sessions push it out."""
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     data = config / "plugins" / "data" / "prime-inline"
     for conversation in (config / "projects").glob("*-" + folder.name.replace("_", "-")):
@@ -311,6 +363,7 @@ def run(name):
 
     try:
         (folder / "work.sh").write_text(WORK)
+        (folder / "gate.sh").write_text(GATE)
         for path, text in FLOWS.items():
             file = folder / ".claude" / "flows" / path
             file.parent.mkdir(parents=True, exist_ok=True)

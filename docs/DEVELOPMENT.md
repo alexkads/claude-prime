@@ -34,7 +34,25 @@ The Rust program calls no model and does not stay running: it receives an event 
 | [`flows/`](../flows) | The flows that come with the mod |
 | [`.rpw.toml`](../.rpw.toml) | The checks of each pull request |
 
-The state of Claude Code lives as long as its process. When a session opens again it is another process, so each run keeps the id of its session, in the file `session` next to `state.json`, and the mod looks for it when it starts.
+## A session that opens again
+
+The state of Claude Code (`$.state`) lives as long as its process, and is empty in another session. When a session opens again it is another process, so what has to come back is kept outside, under the id of the session:
+
+- **The flow:** each run keeps the id in the file `session` next to `state.json`, and `flow.py` looks for it.
+- **The objective and the gates:** in `$.store`, in the key `session:<id>`. `savedSession` and `openedSession`, in `hooks/rules.ts`, say what goes in and what is accepted back.
+
+How the objective and the gates are kept:
+
+- They are saved at every change, because a process that is killed has no last moment. Change them only with `changeObjective` and `changeGates`, which save.
+- A gate loses its result in the copy before it runs, and gets the new one after. The digest of the files, the output and the failures are not saved: the gate runs again, and its output may have a secret.
+- Autonomous mode is not in the copy, so no copy can turn it on.
+- They are looked for once per session: at the start, in the first command or in the first message. A conversation picked in `/resume` has no `session.start`.
+- With no objective and no gate, the key goes away. If a save fails, the mod tries to take the old copy away and tells the person.
+- What is read is checked field by field, since it may be damaged or from another version. Change `format` when an older version would read the new copy wrongly.
+
+Why in `$.store`: it is a file of the mod in the folder of Claude Code, outside the project, that only the user can read, and Claude Code locks it at each write. A gate is a shell command, so whoever writes there chooses a command that may run. Only the commands that come from the user change it, and no tool of the mod writes in those keys. A model with permission to write in that folder could already change the mod itself, which is in the same folder, so the copy gives it nothing new. `$.state` with `lasts: 'transcript'` does not serve: it needs a newer Claude Code, comes back in a fork, and a rewind would bring back what the person removed.
+
+## Tools
 
 The model gets four tools: `mcp__prime__python`, `mcp__prime__objective` (view and complete the objective), `mcp__prime__language` (change the language of the mod, when the user asks) and `mcp__prime__deliver`, which only works for the subagent of a flow.
 
@@ -107,7 +125,7 @@ Run all of this before opening a pull request. The project does not use GitHub A
 python3 tests/real_session.py
 ```
 
-It opens Claude Code with the code of this folder and checks a whole flow, `/flow stop`, a failure with `/flow resume`, and a session that closes halfway and opens again. It takes about a minute, needs `claude` logged in and **spends tokens of your account** (Haiku, few). That is why it only runs when someone asks. For one case, say its name: `python3 tests/real_session.py reopen`.
+It opens Claude Code with the code of this folder and checks a whole flow, `/flow stop`, a failure with `/flow resume`, and a session that closes halfway and opens again, with its objective, its gates and its flow. It takes about three minutes, needs `claude` logged in and **spends tokens of your account** (Haiku, few). That is why it only runs when someone asks. For one case, say its name: `python3 tests/real_session.py reopen`.
 
 No test draws on a real screen. After changing what the mod draws, look at it in the terminal and in the app.
 
