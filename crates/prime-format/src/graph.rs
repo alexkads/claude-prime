@@ -1,374 +1,510 @@
-//! Checks on how a machine's states fit together.
+//! Checks on how the steps fit together.
 //!
-//! Every input names a real port, every route covers every value of the
-//! type it switches on, every join is waited for by its members, and every
-//! state is reachable from an entry state. A machine that passes cannot
-//! stall on an unrouted value or a port that does not exist.
+//! Every input names a real output, every route covers every value of the type it switches on, and every
+//! join is waited for by its members. Once all of that holds, [`crate::paths`] follows the flow itself.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 
-use crate::load::{CONTEXT_FILE, MACHINE_FILE, routed_slot};
-use crate::machine::{Diagnostic, Machine, State, Work};
-use crate::types::Type;
+use crate::document::line_at;
+use crate::load::step::repeats;
+use crate::load::{CONTEXT_FILE, MACHINE_FILE, is_identifier};
+use crate::machine::{Diagnostic, Input, Machine, Route, State, Work};
+use crate::say;
+use crate::suggest::{did_you_mean, listed};
+use crate::types::{Type, describe};
 
-pub(crate) fn check(machine: &Machine) -> Vec<Diagnostic> {
-    let mut problems = Vec::new();
-    let mut report =
-        |at: String, message: String| problems.push(Diagnostic::new(MACHINE_FILE, at, message));
-    if !machine.states.iter().any(|state| state.entry) {
-        report(
-            "states".to_string(),
-            "no entry state: mark the first state with entry = true".to_string(),
-        );
-    }
-    let mut labels: BTreeMap<&str, &str> = BTreeMap::new();
+/// Adds what it finds to `problems`, which comes with what loading found.
+pub(crate) fn check(machine: &Machine, problems: &mut Vec<Diagnostic>) {
+    let mut graph = Graph {
+        machine,
+        broken: problems
+            .iter()
+            .filter(|problem| problem.file == MACHINE_FILE)
+            .map(|problem| problem.at.clone())
+            .collect(),
+        problems,
+    };
+    graph.check_whole();
     for state in &machine.states {
-        if let Work::Agent(agent) = &state.work
-            && let Some(label) = &agent.label
-            && let Some(first) = labels.insert(label, &state.id)
-        {
-            report(
-                format!("states.{}.agent.name", state.id),
-                format!("{label:?} already labels state {first:?}"),
-            );
+        graph.check_inputs(state);
+        graph.check_limits(state);
+        graph.check_next(state);
+        if let Some(route) = &state.route {
+            graph.check_route(state, route);
         }
+        graph.check_join(state);
+        graph.check_texts(state);
     }
-    let joins: BTreeMap<&str, &State> = machine
-        .states
-        .iter()
-        .filter(|state| !state.join.is_empty())
-        .map(|state| (state.id.as_str(), state))
-        .collect();
-    for state in &machine.states {
-        check_inputs(machine, state, &mut report);
-        check_shape(machine, state, &mut report);
-        check_edges(machine, state, &joins, &mut report);
-        check_join(machine, state, &mut report);
+    // The paths of a flow with a wrong name in it say nothing.
+    if problems.iter().all(|problem| problem.file != MACHINE_FILE) {
+        crate::paths::check(machine, problems);
     }
-    check_reachable(machine, &mut report);
-    for state in &machine.states {
-        if let Work::Agent(agent) = &state.work {
-            check_placeholders(
-                machine,
-                state,
-                &agent.prompt_file,
-                &agent.prompt,
-                &mut problems,
-            );
-            if let Some(context) = &machine.context {
-                check_placeholders(machine, state, CONTEXT_FILE, context, &mut problems);
-            }
-            // Rubric checks join the prompt, so they follow its placeholder rules.
-            if let Some(rubric) = &agent.rubric {
-                for rule in &rubric.rules {
-                    check_placeholders(machine, state, &rubric.file, &rule.check, &mut problems);
-                }
-            }
-        }
-    }
-    problems
 }
 
-fn check_inputs(machine: &Machine, state: &State, report: &mut impl FnMut(String, String)) {
-    for input in &state.inputs {
-        let at = format!("states.{}.inputs.{}", state.id, input.name);
-        if machine.param(&input.name).is_some() {
-            report(
-                at.clone(),
-                format!("{:?} is also a param; rename the input", input.name),
-            );
-        }
-        let Some(source) = machine.state(&input.state) else {
-            report(at, format!("{:?} names no state", input.to_string()));
-            continue;
+struct Graph<'a> {
+    machine: &'a Machine,
+    /// Where loading found a problem.
+    broken: Vec<String>,
+    problems: &'a mut Vec<Diagnostic>,
+}
+
+impl<'a> Graph<'a> {
+    fn report(&mut self, state: &State, key: &str, message: String) {
+        let id = &state.id;
+        let at = if key.is_empty() {
+            format!("states.{id}")
+        } else {
+            format!("states.{id}.{key}")
         };
-        if source.output(&input.port).is_none() {
-            let ports: Vec<&str> = source
-                .outputs
-                .iter()
-                .map(|output| output.name.as_str())
-                .collect();
-            report(
-                at.clone(),
-                format!(
-                    "{} has no output {:?} (it has: {})",
-                    input.state,
-                    input.port,
-                    if ports.is_empty() {
-                        "none".to_string()
-                    } else {
-                        ports.join(", ")
-                    }
-                ),
-            );
-        }
-        if input.state == state.id && !input.optional {
-            report(
-                at.clone(),
-                "a state cannot require its own output: mark the self-input optional with ?"
-                    .to_string(),
-            );
-        }
-        if state.entry && !input.optional {
-            report(at, "an entry state's inputs must be optional (add ?): its first entry has nothing to bind".to_string());
-        }
+        self.problems
+            .push(Diagnostic::new(MACHINE_FILE, at, message));
     }
-}
 
-fn check_shape(machine: &Machine, state: &State, report: &mut impl FnMut(String, String)) {
-    let at = format!("states.{}", state.id);
-    // The flow would pause before the step ran out of time.
-    if let (Some(budget), Some(run)) = (state.budget_ms, machine.run.budget_ms)
-        && budget > run
-    {
-        report(
-            format!("{at}.budget"),
-            "exceeds the run budget; raise run.budget or lower this one".to_string(),
-        );
+    /// Whether loading already has a problem with `section` or with this name in it. Then what the name
+    /// means is not known, and a second error about it would only confuse.
+    fn is_unsure(&self, section: &str, name: &str) -> bool {
+        self.broken.iter().any(|at| {
+            at == section
+                || at
+                    .strip_prefix(section)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .and_then(|rest| rest.strip_prefix(name))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
     }
-    if let Some(foreach) = &state.foreach {
-        if matches!(state.work, Work::Python(_)) {
-            report(
-                format!("{at}.foreach"),
-                "only agent states can fan out with foreach".to_string(),
+
+    /// The step of this name; reports one that does not exist.
+    fn find(&mut self, from: &State, key: &str, id: &str) -> Option<&'a State> {
+        let found = self.machine.state(id);
+        if found.is_none() && !self.is_unsure("states", id) {
+            let names = || self.machine.states.iter().map(|state| state.id.as_str());
+            let (hint, known) = (did_you_mean(id, names()), listed(names()));
+            let message = say!(
+                "there is no step {id:?}{hint}; the flow has: {known}",
+                "não existe a etapa {id:?}{hint}; o fluxo tem: {known}",
+                "no existe el paso {id:?}{hint}; el flujo tiene: {known}"
             );
+            self.report(from, key, message);
         }
-        match state.input(&foreach.over) {
-            None => report(
-                format!("{at}.foreach.over"),
-                format!("{:?} is not an input of this state", foreach.over),
-            ),
-            Some(input) => {
-                let ty = machine
-                    .state(&input.state)
-                    .and_then(|source| source.output(&input.port))
-                    .map(|output| &output.slot.ty);
-                if !matches!(ty, Some(Type::List(_) | Type::Json) | None) {
-                    report(
-                        format!("{at}.foreach.over"),
-                        format!("{:?} is not a list", foreach.over),
-                    );
-                }
+        found
+    }
+
+    fn check_whole(&mut self) {
+        let states = &self.machine.states;
+        if states.is_empty() {
+            if !self.broken.iter().any(|at| at.starts_with("states")) {
+                let message = say!(
+                    "a flow needs at least one step, as [states.<name>]",
+                    "um fluxo precisa de pelo menos uma etapa, como [states.<nome>]",
+                    "un flujo necesita al menos un paso, como [states.<nombre>]"
+                );
+                self.problems
+                    .push(Diagnostic::new(MACHINE_FILE, "states", message));
+            }
+        } else if !states.iter().any(|state| state.entry) {
+            let message = say!(
+                "no step starts the flow; put entry = true in the first one",
+                "nenhuma etapa começa o fluxo; ponha entry = true na primeira",
+                "ningún paso empieza el flujo; pon entry = true en el primero"
+            );
+            self.problems
+                .push(Diagnostic::new(MACHINE_FILE, "states", message));
+        }
+        let mut labels: BTreeMap<&str, &str> = BTreeMap::new();
+        for state in states {
+            if let Work::Agent(agent) = &state.work
+                && let Some(label) = &agent.label
+                && let Some(first) = labels.insert(label, &state.id)
+            {
+                let message = say!(
+                    "{label:?} is already the name in the step {first:?}",
+                    "{label:?} já é o nome na etapa {first:?}",
+                    "{label:?} ya es el nombre en el paso {first:?}"
+                );
+                self.report(state, "agent.name", message);
             }
         }
     }
-}
 
-fn check_edges(
-    machine: &Machine,
-    state: &State,
-    joins: &BTreeMap<&str, &State>,
-    report: &mut impl FnMut(String, String),
-) {
-    let at = format!("states.{}", state.id);
-    if !state.next.is_empty() && state.route.is_some() {
-        report(at.clone(), "use next or route, not both".to_string());
+    fn check_inputs(&mut self, state: &State) {
+        for input in &state.inputs {
+            let name = &input.name;
+            let key = format!("inputs.{name}");
+            if self.machine.param(name).is_some() {
+                let message = say!(
+                    "{name:?} is also a parameter; give the input another name",
+                    "{name:?} também é um parâmetro; dê outro nome à entrada",
+                    "{name:?} también es un parámetro; dale otro nombre a la entrada"
+                );
+                self.report(state, &key, message);
+            }
+            if state.entry && !input.optional {
+                let message = say!(
+                    "this step starts the flow, and nothing has been delivered yet; add ? at the end",
+                    "esta etapa começa o fluxo, e ainda não há nada entregue; ponha ? no fim",
+                    "este paso empieza el flujo, y todavía no hay nada entregado; pon ? al final"
+                );
+                self.report(state, &key, message);
+            } else if input.state == state.id && !input.optional {
+                let message = say!(
+                    "a step cannot require what it delivers itself; add ? at the end",
+                    "uma etapa não pode exigir o que ela mesma entrega; ponha ? no fim",
+                    "un paso no puede exigir lo que él mismo entrega; pon ? al final"
+                );
+                self.report(state, &key, message);
+            }
+            let Some(source) = self.find(state, &key, &input.state) else {
+                continue;
+            };
+            self.check_output(state, &key, input, source);
+        }
     }
-    let mut seen = BTreeSet::new();
-    for target in &state.next {
-        if !seen.insert(target) {
-            report(format!("{at}.next"), format!("{target:?} is listed twice"));
-        } else if machine.state(target).is_none() {
-            report(format!("{at}.next"), format!("{target:?} names no state"));
-        } else if let Some(join) = joins.get(target.as_str())
-            && !join.join.contains(&state.id)
+
+    fn check_output(&mut self, state: &State, key: &str, input: &Input, source: &State) {
+        let Input {
+            state: from, port, ..
+        } = input;
+        let Some(output) = source.output(port) else {
+            if !self.is_unsure(&format!("states.{from}.outputs"), port) {
+                let message = missing_output(from, port, source);
+                self.report(state, key, message);
+            }
+            return;
+        };
+        if output.slot.optional && !input.optional {
+            let message = say!(
+                "{from}.{port} is optional, so this input is too; add ? at the end",
+                "{from}.{port} é opcional, então esta entrada também é; ponha ? no fim",
+                "{from}.{port} es opcional, así que esta entrada también; pon ? al final"
+            );
+            self.report(state, key, message);
+        }
+    }
+
+    fn check_limits(&mut self, state: &State) {
+        // The flow would pause before the step ran out of time.
+        if let (Some(budget), Some(run)) = (state.budget_ms, self.machine.run.budget_ms)
+            && budget > run
         {
-            report(
-                format!("{at}.next"),
-                format!(
-                    "{target} joins {}; add {} to its join list or route elsewhere",
-                    join.join.join(", "),
-                    state.id
-                ),
+            let message = say!(
+                "more than the budget of the whole flow; raise run.budget or lower this one",
+                "maior que o tempo do fluxo inteiro; aumente run.budget ou diminua este",
+                "mayor que el tiempo del flujo entero; aumenta run.budget o reduce este"
             );
+            self.report(state, "budget", message);
         }
-    }
-    if let Some(route) = &state.route {
-        match routed_slot(state, route, &machine.records) {
-            Err(error) => report(format!("{at}.route"), error),
-            Ok(slot) => {
-                let values: Vec<String> = match &slot.ty {
-                    Type::Enum(values) => values.clone(),
-                    Type::Bool => vec!["true".to_string(), "false".to_string()],
-                    other => {
-                        report(
-                            format!("{at}.route"),
-                            format!(
-                                "route on {:?}: a route switches on an enum or bool, not {}; compute the choice in a python state",
-                                route.port,
-                                crate::types::describe(other)
-                            ),
-                        );
-                        Vec::new()
-                    }
-                };
-                if slot.optional {
-                    report(
-                        format!("{at}.route"),
-                        "a route cannot switch on an optional field".to_string(),
-                    );
-                }
-                let arms: BTreeSet<&str> =
-                    route.arms.iter().map(|(value, _)| value.as_str()).collect();
-                let missing: Vec<&str> = values
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|value| !arms.contains(value))
-                    .collect();
-                if !values.is_empty() && !missing.is_empty() {
-                    report(
-                        format!("{at}.route"),
-                        format!(
-                            "no route for {}: every value needs a target",
-                            missing.join(", ")
-                        ),
-                    );
-                }
-                for (value, target) in &route.arms {
-                    if !values.is_empty() && !values.contains(value) {
-                        report(
-                            format!("{at}.route.{value}"),
-                            format!(
-                                "{value:?} is not a value of {} (values: {})",
-                                route.port,
-                                values.join(", ")
-                            ),
-                        );
-                    }
-                    if machine.state(target).is_none() {
-                        report(
-                            format!("{at}.route.{value}"),
-                            format!("{target:?} names no state"),
-                        );
-                    } else if joins.contains_key(target.as_str()) {
-                        report(
-                            format!("{at}.route.{value}"),
-                            format!("{target} is a join; a join's members reach it with next"),
-                        );
-                    }
-                }
+        let Some(foreach) = &state.foreach else {
+            return;
+        };
+        if matches!(state.work, Work::Python(_)) {
+            let message = say!(
+                "only a step with a subagent can have foreach",
+                "só uma etapa com subagente pode ter foreach",
+                "solo un paso con subagente puede tener foreach"
+            );
+            self.report(state, "foreach", message);
+        }
+        let over = &foreach.over;
+        let Some(input) = state.input(over) else {
+            if !self.is_unsure(&format!("states.{}.inputs", state.id), over) {
+                let names = || state.inputs.iter().map(|input| input.name.as_str());
+                let (hint, known) = (did_you_mean(over, names()), listed(names()));
+                let message = say!(
+                    "{over:?} is not an input of this step{hint}; it has: {known}",
+                    "{over:?} não é uma entrada desta etapa{hint}; ela tem: {known}",
+                    "{over:?} no es una entrada de este paso{hint}; tiene: {known}"
+                );
+                self.report(state, "foreach.over", message);
             }
+            return;
+        };
+        let Some((source, output)) = self
+            .machine
+            .state(&input.state)
+            .and_then(|source| Some((source, source.output(&input.port)?)))
+        else {
+            return;
+        };
+        // What a step with foreach delivers is already one list, except for texts, which become one text.
+        let is_list = match &output.slot.ty {
+            Type::List(_) | Type::Json => true,
+            Type::Text => false,
+            _ => source.foreach.is_some(),
+        };
+        if !is_list {
+            let kind = describe(&output.slot.ty);
+            let message = say!(
+                "{input} is not a list: {kind}",
+                "{input} não é uma lista: {kind}",
+                "{input} no es una lista: {kind}"
+            );
+            self.report(state, "foreach.over", message);
         }
     }
-}
 
-fn check_join(machine: &Machine, state: &State, report: &mut impl FnMut(String, String)) {
-    let at = format!("states.{}", state.id);
-    if !state.join.is_empty() {
-        if state.join.len() < 2 {
-            report(
-                format!("{at}.join"),
-                "a join waits for two or more states".to_string(),
+    fn check_next(&mut self, state: &State) {
+        if !state.next.is_empty() && state.route.is_some() {
+            let message = say!(
+                "use next or route, not both",
+                "use next ou route, não os dois",
+                "usa next o route, no los dos"
             );
+            self.report(state, "route", message);
         }
-        let mut members = BTreeSet::new();
-        for member in &state.join {
-            if !members.insert(member) {
-                report(format!("{at}.join"), format!("{member:?} is listed twice"));
+        for message in repeats(&state.next) {
+            self.report(state, "next", message);
+        }
+        for target in &state.next {
+            let Some(found) = self.find(state, "next", target) else {
                 continue;
-            }
-            match machine.state(member) {
-                None => report(format!("{at}.join"), format!("{member:?} names no state")),
-                Some(found) if !found.next.contains(&state.id) => {
-                    report(
-                        format!("{at}.join"),
-                        format!("{member} must name {} in its next", state.id),
-                    );
-                }
-                Some(_) => {}
+            };
+            if !found.join.is_empty() && !found.join.contains(&state.id) {
+                let (id, members) = (&state.id, found.join.join(", "));
+                let message = say!(
+                    "{target} waits for {members}; put {id} in its join too, or go to another step",
+                    "{target} espera por {members}; ponha {id} no join dela também, ou vá para outra etapa",
+                    "{target} espera a {members}; pon {id} en su join también, o ve a otro paso"
+                );
+                self.report(state, "next", message);
             }
         }
     }
-}
 
-fn check_reachable(machine: &Machine, report: &mut impl FnMut(String, String)) {
-    let mut reached: BTreeSet<&str> = BTreeSet::new();
-    let mut queue: VecDeque<&str> = machine
-        .states
-        .iter()
-        .filter(|state| state.entry)
-        .map(|state| state.id.as_str())
-        .collect();
-    while let Some(id) = queue.pop_front() {
-        if !reached.insert(id) {
-            continue;
-        }
-        if let Some(state) = machine.state(id) {
-            let routed = state
-                .route
+    fn check_route(&mut self, state: &State, route: &Route) {
+        if let Some(values) = self.routed_values(state, route) {
+            let known = values.join(", ");
+            let missing: Vec<&str> = values
                 .iter()
-                .flat_map(|route| route.arms.iter().map(|(_, target)| target));
-            queue.extend(state.next.iter().chain(routed).map(String::as_str));
-        }
-    }
-    for state in &machine.states {
-        if !reached.contains(state.id.as_str()) {
-            report(
-                format!("states.{}", state.id),
-                "unreachable: no entry state leads here through next or route".to_string(),
-            );
-        }
-    }
-}
-
-/// The `{{name}}` placeholders in a prompt, and any `{name}` written with
-/// single braces where `{{name}}` was meant.
-fn scan_placeholders(text: &str) -> (Vec<&str>, Vec<&str>) {
-    let mut doubled = Vec::new();
-    let mut single = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('{') {
-        let after = &rest[open..];
-        if let Some(inner) = after.strip_prefix("{{") {
-            if let Some(close) = inner.find("}}") {
-                let name = inner[..close].trim();
-                if crate::load::is_identifier(name) {
-                    doubled.push(name);
+                .map(String::as_str)
+                .filter(|value| !route.arms.iter().any(|(arm, _)| arm == value))
+                .collect();
+            if !missing.is_empty() {
+                let missing = missing.join(", ");
+                let message = say!(
+                    "every value needs a step, and these have none: {missing}",
+                    "todo valor precisa de uma etapa, e estes não têm: {missing}",
+                    "cada valor necesita un paso, y estos no lo tienen: {missing}"
+                );
+                self.report(state, "route", message);
+            }
+            for (value, _) in &route.arms {
+                if !values.contains(value) {
+                    let (port, hint) = (&route.port, did_you_mean(value, missing.iter().copied()));
+                    let message = say!(
+                        "{value:?} is not a value of {port}{hint}; it has: {known}",
+                        "{value:?} não é um valor de {port}{hint}; ele tem: {known}",
+                        "{value:?} no es un valor de {port}{hint}; tiene: {known}"
+                    );
+                    self.report(state, &format!("route.{value}"), message);
                 }
-                rest = &inner[close + 2..];
-                continue;
-            }
-            rest = inner;
-            continue;
-        }
-        let inner = &after[1..];
-        if let Some(close) = inner.find('}') {
-            let name = &inner[..close];
-            if crate::load::is_identifier(name) {
-                single.push(name);
             }
         }
-        rest = inner;
+        for (value, target) in &route.arms {
+            let key = format!("route.{value}");
+            if let Some(found) = self.find(state, &key, target)
+                && !found.join.is_empty()
+            {
+                let message = say!(
+                    "{target} is a join, and a join is reached only with next",
+                    "{target} é uma junção, e só se chega a uma junção com next",
+                    "{target} es una unión, y a una unión solo se llega con next"
+                );
+                self.report(state, &key, message);
+            }
+        }
     }
-    (doubled, single)
+
+    /// The values a route has to cover, or `None` when what it switches on is wrong.
+    fn routed_values(&mut self, state: &State, route: &Route) -> Option<Vec<String>> {
+        let port = &route.port;
+        if self.is_unsure(&format!("states.{}.outputs", state.id), port) {
+            return None;
+        }
+        let Some(output) = state.output(port) else {
+            let message = missing_output(&state.id, port, state);
+            self.report(state, "route.on", message);
+            return None;
+        };
+        let mut slot = &output.slot;
+        if let Some(field) = &route.field {
+            let Type::Record(record) = &slot.ty else {
+                let message = say!(
+                    "{port} is not a record, so it has no field {field:?}",
+                    "{port} não é um registro, então não tem o campo {field:?}",
+                    "{port} no es un registro, así que no tiene el campo {field:?}"
+                );
+                self.report(state, "route.on", message);
+                return None;
+            };
+            if self.is_unsure(&format!("types.{record}"), field) {
+                return None;
+            }
+            let fields = self.machine.records.fields(record).unwrap_or_default();
+            let Some((_, inner)) = fields.iter().find(|(name, _)| name == field) else {
+                let names = || fields.iter().map(|(name, _)| name.as_str());
+                let (hint, known) = (did_you_mean(field, names()), listed(names()));
+                let message = say!(
+                    "{record} has no field {field:?}{hint}; it has: {known}",
+                    "{record} não tem o campo {field:?}{hint}; ele tem: {known}",
+                    "{record} no tiene el campo {field:?}{hint}; tiene: {known}"
+                );
+                self.report(state, "route.on", message);
+                return None;
+            };
+            if !slot.optional {
+                slot = inner;
+            }
+        }
+        if slot.optional {
+            let message = say!(
+                "a route cannot switch on an optional value",
+                "um route não pode escolher por um valor opcional",
+                "un route no puede elegir por un valor opcional"
+            );
+            self.report(state, "route.on", message);
+            return None;
+        }
+        match &slot.ty {
+            Type::Enum(values) => Some(values.clone()),
+            Type::Bool => Some(vec!["true".to_string(), "false".to_string()]),
+            other => {
+                let kind = describe(other);
+                let message = say!(
+                    "a route switches on an enum or a bool, not on this ({kind}); compute the choice in a Python step",
+                    "um route escolhe por um enum ou um bool, não por isto ({kind}); calcule a escolha em uma etapa Python",
+                    "un route elige por un enum o un bool, no por esto ({kind}); calcula la elección en un paso de Python"
+                );
+                self.report(state, "route.on", message);
+                None
+            }
+        }
+    }
+
+    fn check_join(&mut self, state: &State) {
+        if state.join.len() == 1 {
+            let message = say!(
+                "a join waits for two steps or more",
+                "uma junção espera por duas etapas ou mais",
+                "una unión espera a dos pasos o más"
+            );
+            self.report(state, "join", message);
+        }
+        for message in repeats(&state.join) {
+            self.report(state, "join", message);
+        }
+        for member in &state.join {
+            if let Some(found) = self.find(state, "join", member)
+                && !found.next.contains(&state.id)
+                && !self.is_unsure(&format!("states.{member}"), "next")
+            {
+                let id = &state.id;
+                let message = say!(
+                    "{member} must have {id} in its next",
+                    "{member} precisa ter {id} no next dela",
+                    "{member} debe tener {id} en su next"
+                );
+                self.report(state, "join", message);
+            }
+        }
+    }
+
+    /// The placeholders of the prompt, of the context and of the rubric, which joins the prompt.
+    fn check_texts(&mut self, state: &State) {
+        let Work::Agent(agent) = &state.work else {
+            return;
+        };
+        self.check_text(state, &agent.prompt_file, &agent.prompt, 1);
+        if let Some(context) = &self.machine.context {
+            self.check_text(state, CONTEXT_FILE, context, 1);
+        }
+        if let Some(rubric) = &agent.rubric {
+            for rule in &rubric.rules {
+                self.check_text(state, &rubric.file, &rule.check, rule.line);
+            }
+        }
+    }
+
+    fn check_text(&mut self, state: &State, file: &str, text: &str, first_line: usize) {
+        let machine = self.machine;
+        let names = || {
+            let inputs = state.inputs.iter().map(|input| input.name.as_str());
+            inputs.chain(machine.params.iter().map(|param| param.name.as_str()))
+        };
+        for Placeholder {
+            name,
+            offset,
+            doubled,
+        } in placeholders(text)
+        {
+            let is_known = names().any(|known| known == name);
+            let message = if doubled
+                && !is_known
+                && !self.is_unsure("params", name)
+                && !self.is_unsure(&format!("states.{}.inputs", state.id), name)
+            {
+                let (hint, known) = (did_you_mean(name, names()), listed(names()));
+                say!(
+                    "{{{{{name}}}}} is not a parameter nor an input of this step{hint}; it has: {known}",
+                    "{{{{{name}}}}} não é um parâmetro nem uma entrada desta etapa{hint}; ela tem: {known}",
+                    "{{{{{name}}}}} no es un parámetro ni una entrada de este paso{hint}; tiene: {known}"
+                )
+            } else if !doubled && is_known {
+                say!(
+                    "{{{name}}} has single braces; write {{{{{name}}}}} to put the value there",
+                    "{{{name}}} tem chaves simples; escreva {{{{{name}}}}} para pôr o valor ali",
+                    "{{{name}}} tiene llaves simples; escribe {{{{{name}}}}} para poner el valor ahí"
+                )
+            } else {
+                continue;
+            };
+            let mut problem = Diagnostic::new(file, format!("states.{}", state.id), message);
+            problem.line = Some(first_line + line_at(text, offset) - 1);
+            self.problems.push(problem);
+        }
+    }
 }
 
-fn check_placeholders(
-    machine: &Machine,
-    state: &State,
-    file: &str,
-    text: &str,
-    problems: &mut Vec<Diagnostic>,
-) {
-    let known = |name: &str| machine.param(name).is_some() || state.input(name).is_some();
-    let (doubled, single) = scan_placeholders(text);
-    for name in doubled {
-        if !known(name) {
-            let at = format!("states.{}", state.id);
-            problems.push(Diagnostic::new(
-                file,
-                at,
-                format!("{{{{{name}}}}} is neither a param nor an input of this state"),
-            ));
+fn missing_output(id: &str, port: &str, state: &State) -> String {
+    let names = || state.outputs.iter().map(|output| output.name.as_str());
+    let (hint, known) = (did_you_mean(port, names()), listed(names()));
+    say!(
+        "{id} has no output {port:?}{hint}; it has: {known}",
+        "{id} não tem a saída {port:?}{hint}; ela tem: {known}",
+        "{id} no tiene la salida {port:?}{hint}; tiene: {known}"
+    )
+}
+
+struct Placeholder<'a> {
+    name: &'a str,
+    offset: usize,
+    /// Written as `{{name}}`, and not as the `{name}` of who forgot a brace.
+    doubled: bool,
+}
+
+fn placeholders(text: &str) -> Vec<Placeholder<'_>> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(open) = text[from..].find('{') {
+        let offset = from + open;
+        let doubled = text[offset..].starts_with("{{");
+        let (inner, end) = if doubled {
+            (offset + 2, "}}")
+        } else {
+            (offset + 1, "}")
+        };
+        from = inner;
+        if let Some(length) = text[inner..].find(end) {
+            let name = &text[inner..inner + length];
+            let name = if doubled { name.trim() } else { name };
+            if is_identifier(name) {
+                found.push(Placeholder {
+                    name,
+                    offset,
+                    doubled,
+                });
+                from = inner + length + end.len();
+            }
         }
     }
-    for name in single {
-        if known(name) {
-            problems.push(Diagnostic::new(
-                file,
-                format!("states.{}", state.id),
-                format!("{{{name}}} has single braces; write {{{{{name}}}}} to insert the value"),
-            ));
-        }
-    }
+    found
 }

@@ -23,11 +23,21 @@ pub fn choose(code: &str) {
     });
 }
 
+#[must_use]
 pub fn current() -> Language {
     CURRENT.get()
 }
 
+/// Runs `work` with every text in English, for what only the model reads.
+pub fn in_english<T>(work: impl FnOnce() -> T) -> T {
+    let before = CURRENT.replace(Language::English);
+    let result = work();
+    CURRENT.set(before);
+    result
+}
+
 /// `format!` with the text in English, in Portuguese and in Spanish. The arguments come after a `;`.
+#[macro_export]
 macro_rules! say {
     ($en:literal, $pt:literal, $es:literal $(; $($args:tt)*)?) => {
         match $crate::language::current() {
@@ -37,5 +47,3 @@ macro_rules! say {
         }
     };
 }
-
-pub(crate) use say;

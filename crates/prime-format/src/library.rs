@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::load::{MACHINE_FILE, load_machine_dir};
+use crate::say;
+use crate::suggest::{did_you_mean, listed};
 
 /// A folder with one folder per flow, and what to call it (`project`, `user`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +28,8 @@ pub struct LibraryMachine {
 /// name: running it shows its errors instead of falling through to another flow.
 #[derive(Debug, Default)]
 pub struct Library {
-    claims: BTreeMap<String, Result<LibraryMachine, String>>,
-    /// Every broken folder, `<path>: <errors>`, in the order they were read.
+    claims: BTreeMap<String, Result<LibraryMachine, Vec<String>>>,
+    /// Every broken folder, with its first problem, in the order they were read.
     pub warnings: Vec<String>,
 }
 
@@ -44,21 +46,21 @@ impl Library {
     pub fn resolve(&self, name: &str) -> Result<&LibraryMachine, String> {
         match self.claims.get(name) {
             Some(Ok(machine)) => Ok(machine),
-            Some(Err(error)) => Err(format!(
-                "the library machine {name:?} exists but is broken ({error})"
-            )),
+            Some(Err(problems)) => {
+                let list = problems.join("\n- ");
+                Err(say!(
+                    "The flow {name:?} has problems and does not run until they are fixed:\n- {list}",
+                    "O fluxo {name:?} tem problemas e não roda até serem corrigidos:\n- {list}",
+                    "El flujo {name:?} tiene problemas y no se ejecuta hasta corregirlos:\n- {list}"
+                ))
+            }
             None => {
-                let names: Vec<&str> = self
-                    .machines()
-                    .map(|machine| machine.name.as_str())
-                    .collect();
-                Err(format!(
-                    "no library machine named {name:?} (machines: {})",
-                    if names.is_empty() {
-                        "none".to_string()
-                    } else {
-                        names.join(", ")
-                    }
+                let names = || self.machines().map(|machine| machine.name.as_str());
+                let (hint, known) = (did_you_mean(name, names()), listed(names()));
+                Err(say!(
+                    "There is no flow {name:?}{hint}. Flows: {known}.",
+                    "Não há um fluxo {name:?}{hint}. Fluxos: {known}.",
+                    "No hay un flujo {name:?}{hint}. Flujos: {known}."
                 ))
             }
         }
@@ -91,20 +93,27 @@ pub fn scan_library(levels: &[Level]) -> Library {
                     source: level.source.clone(),
                     path: folder.clone(),
                 }),
-                Ok(machine) => Err(format!(
-                    "declares the name {:?}; rename the directory or the machine so they match",
-                    machine.name
-                )),
-                Err(problems) => Err(problems
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")),
+                Ok(machine) => {
+                    let other = machine.name;
+                    let message = say!(
+                        "{other:?} is not the name of the folder; make them the same",
+                        "{other:?} não é o nome da pasta; deixe os dois iguais",
+                        "{other:?} no es el nombre de la carpeta; deja los dos iguales"
+                    );
+                    Err(vec![format!("{MACHINE_FILE}: name: {message}")])
+                }
+                Err(problems) => Err(problems.iter().map(ToString::to_string).collect()),
             };
-            if let Err(error) = &claim {
+            if let Err(problems) = &claim
+                && let Some((first, others)) = problems.split_first()
+            {
+                let more = match others.len() {
+                    0 => String::new(),
+                    n => say!(" (and {n} more)", " (e mais {n})", " (y {n} más)"),
+                };
                 library
                     .warnings
-                    .push(format!("{}: {error}", folder.display()));
+                    .push(format!("{}: {first}{more}", folder.display()));
             }
             library.claims.entry(name).or_insert(claim);
         }
@@ -161,11 +170,11 @@ mod tests {
             library
                 .resolve("broken")
                 .unwrap_err()
-                .starts_with("the library machine \"broken\" exists but is broken")
+                .starts_with("The flow \"broken\" has problems and does not run until they are fixed:\n- machine.toml: name: missing\n- ")
         );
         assert_eq!(
-            library.resolve("absent").unwrap_err(),
-            "no library machine named \"absent\" (machines: sweep)"
+            library.resolve("swep").unwrap_err(),
+            "There is no flow \"swep\" (did you mean \"sweep\"?). Flows: sweep."
         );
         assert_eq!(library.warnings.len(), 2, "{:?}", library.warnings);
     }

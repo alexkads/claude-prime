@@ -1,13 +1,8 @@
-//! Finds the flows, checks that this executor can run them and reads the typed parameters.
+//! Finds the flows and reads the typed parameters.
 
 use prime_format::types::Type;
-use prime_format::{Diagnostic, Level, Machine, Work, bind_params, scan_library};
+use prime_format::{Diagnostic, Level, Machine, bind_params, say, scan_library};
 use serde_json::{Map, Value, json};
-
-use crate::language::say;
-
-/// A Python step is a single call, and the Claude Code engine cuts it at ten minutes.
-pub const MAX_PYTHON_MS: u64 = 9 * 60 * 1000;
 
 pub fn join(problems: &[Diagnostic]) -> String {
     problems
@@ -39,47 +34,7 @@ pub fn find(levels: &[Level], name: &str) -> Result<(Machine, String), String> {
     let found = scan_library(levels);
     let flow = found.resolve(name)?;
     let machine = prime_format::load_machine_dir(&flow.path).map_err(|problems| join(&problems))?;
-    let problems = unsupported(&machine);
-    if problems.is_empty() {
-        Ok((machine, flow.source.clone()))
-    } else {
-        Err(problems.join("\n"))
-    }
-}
-
-/// What the format accepts and this executor does not do. Refusing beats ignoring.
-pub fn unsupported(machine: &Machine) -> Vec<String> {
-    let mut problems = Vec::new();
-    for state in &machine.states {
-        let id = &state.id;
-        match &state.work {
-            Work::Agent(agent) => {
-                if let Some(model) = &agent.model
-                    && !model_accepted(model)
-                {
-                    problems.push(say!(
-                        "{id}: model {model:?} does not run here; use haiku, sonnet, opus, fable or a claude-* id",
-                        "{id}: o modelo {model:?} não roda aqui; use haiku, sonnet, opus, fable ou um id claude-*",
-                        "{id}: el modelo {model:?} no se ejecuta aquí; usa haiku, sonnet, opus, fable o un id claude-*"
-                    ));
-                }
-            }
-            Work::Python(_) => {
-                if state.budget_ms.is_some_and(|ms| ms > MAX_PYTHON_MS) {
-                    problems.push(say!(
-                        "{id}: a Python step takes at most 9 minutes",
-                        "{id}: uma etapa Python leva no máximo 9 minutos",
-                        "{id}: un paso de Python dura como máximo 9 minutos"
-                    ));
-                }
-            }
-        }
-    }
-    problems
-}
-
-fn model_accepted(model: &str) -> bool {
-    matches!(model, "haiku" | "sonnet" | "opus" | "fable") || model.starts_with("claude-")
+    Ok((machine, flow.source.clone()))
 }
 
 /// `a=1 b=text with spaces`: each value runs until the next `parameter=`. With no `=` at all, the
@@ -147,5 +102,5 @@ pub fn read_params(machine: &Machine, text: &str) -> Result<Map<String, Value>, 
             ));
         }
     }
-    bind_params(machine, &values).map_err(|problems| join(&problems))
+    bind_params(machine, &values).map_err(|problems| problems.join("\n"))
 }

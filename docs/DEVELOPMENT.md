@@ -30,7 +30,7 @@ The Rust program calls no model and does not stay running: it receives an event 
 | [`src/`](../src) | The flow runner, on top of `prime-format` |
 | [`crates/prime-format`](../crates/prime-format) | The format of a flow: reads the folder and checks every rule before anything runs |
 | [`src/approval.rs`](../src/approval.rs) | Keeps a copy of each approved flow of a project and compares it before a run |
-| [`src/language.rs`](../src/language.rs) | `say!`, which picks the text in the language of the request |
+| [`crates/prime-format/src/language.rs`](../crates/prime-format/src/language.rs) | `say!`, which picks the text in the language of the request |
 | [`flows/`](../flows) | The flows that come with the mod |
 | [`.rpw.toml`](../.rpw.toml) | The checks of each pull request |
 
@@ -58,7 +58,7 @@ To add a language:
 
 1. Copy `hooks/languages/en.ts`, translate it and list it in `hooks/languages/index.ts`, with the pattern that recognizes its name. The type `Messages` points out what is missing.
 2. Add it to each text of `scripts/messages.py`.
-3. Add it to `src/language.rs`, as one more argument of `say!`. The compiler points out each text that is missing.
+3. Add it to `crates/prime-format/src/language.rs`, as one more argument of `say!`. The compiler points out each text that is missing.
 4. Add it to the tests and to the README.
 
 The refusal of a flow has a rule: in every language, the folder ends a line and the text ends with `/flow approve <name>`. That is how the mod finds the row where it draws the approval.

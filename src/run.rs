@@ -6,13 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use prime_format::language::in_english;
 use prime_format::types::Type;
-use prime_format::{Contract, FailurePolicy, Machine, State, Work};
+use prime_format::{Contract, FailurePolicy, MAX_PYTHON_MS, Machine, State, Work, say};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::language::say;
-use crate::library::MAX_PYTHON_MS;
 use crate::text;
 
 const DEFAULT_PARALLEL: u64 = 8;
@@ -301,7 +300,8 @@ impl<'a> Engine<'a> {
             return Err("unknown step".into());
         };
         let contract = Contract::for_outputs(self.machine, &state.outputs);
-        contract.check(&values).map_err(|p| p.join("\n"))?;
+        contract.drop_empty(&mut values);
+        in_english(|| contract.check(&values)).map_err(|p| p.join("\n"))?;
         let target = self.run_dir.join("files").join(self.key(l));
         for (name, value) in &mut values {
             if contract.slot(name).is_some_and(|s| s.ty == Type::File)
@@ -348,7 +348,7 @@ impl<'a> Engine<'a> {
         let Some(state) = self.state_of(l.entry) else {
             return;
         };
-        let Some(Value::Object(values)) = values else {
+        let Some(Value::Object(mut values)) = values else {
             self.fail(
                 l,
                 say!(
@@ -361,6 +361,7 @@ impl<'a> Engine<'a> {
             return;
         };
         let contract = Contract::for_outputs(self.machine, &state.outputs);
+        contract.drop_empty(&mut values);
         let missing = contract.missing(&values).join(", ");
         match contract.check(&values) {
             Err(problems) => self.fail(l, problems.join("; "), true),
@@ -676,7 +677,17 @@ impl<'a> Engine<'a> {
         }
         match self.bind(i) {
             Ok(None) => {}
-            Ok(Some(items)) => {
+            Ok(Some((items, left_out))) => {
+                if left_out > 0 {
+                    self.run.notes.push(say!(
+                        "{}: {left_out} of {} items were left out, because max = {}",
+                        "{}: {left_out} de {} itens ficaram de fora, porque max = {}",
+                        "{}: {left_out} de {} elementos quedaron fuera, porque max = {}";
+                        state.id,
+                        items.len() + left_out,
+                        items.len()
+                    ));
+                }
                 let e = &mut self.run.entries[i];
                 e.progress = Progress::Running;
                 e.items = items
@@ -734,8 +745,9 @@ impl<'a> Engine<'a> {
             .any(|e| e.step == step && matches!(e.progress, Progress::Queued | Progress::Running))
     }
 
-    /// The input values of each item. `None`: a source is still going to finish.
-    fn bind(&self, i: usize) -> Result<Option<Vec<Values>>, String> {
+    /// The input values of each item, and how many items `foreach.max` left out. `None`: a source
+    /// is still going to finish.
+    fn bind(&self, i: usize) -> Result<Option<(Vec<Values>, usize)>, String> {
         let Some(state) = self.state_of(i) else {
             return Ok(None);
         };
@@ -778,20 +790,20 @@ impl<'a> Engine<'a> {
             }
         }
         let (Some(each), Some(items)) = (&state.foreach, list) else {
-            return Ok(Some(vec![base]));
+            return Ok(Some((vec![base], 0)));
         };
         let max = usize::try_from(each.max).unwrap_or(usize::MAX);
-        Ok(Some(
-            items
-                .into_iter()
-                .take(max)
-                .map(|value| {
-                    let mut inputs = base.clone();
-                    inputs.insert(each.over.clone(), value);
-                    inputs
-                })
-                .collect(),
-        ))
+        let left_out = items.len().saturating_sub(max);
+        let items = items
+            .into_iter()
+            .take(max)
+            .map(|value| {
+                let mut inputs = base.clone();
+                inputs.insert(each.over.clone(), value);
+                inputs
+            })
+            .collect();
+        Ok(Some((items, left_out)))
     }
 
     fn launch_items(&mut self, entry: usize) {
@@ -833,7 +845,7 @@ impl<'a> Engine<'a> {
                     "key": key,
                     "description": format!("{}: {}", self.machine.name, agent.label.as_ref().unwrap_or(&state.id)),
                     "model": agent.model,
-                    "prompt": text::prompt(self.machine, state, agent, inputs),
+                    "prompt": in_english(|| text::prompt(self.machine, state, agent, inputs)),
                 }),
                 Work::Python(call) => json!({
                     "type": "python",

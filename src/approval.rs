@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use prime_format::Machine;
 use serde_json::{Value, json};
 
-use crate::language::say;
+use prime_format::say;
 
 type Files = BTreeMap<PathBuf, Vec<u8>>;
 

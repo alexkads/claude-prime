@@ -1,5 +1,7 @@
 //! Durations written as words: `90s`, `30m`, `6h`, `1d`, `1h30m`.
 
+use crate::say;
+
 const UNITS: [(char, u64); 4] = [
     ('d', 86_400_000),
     ('h', 3_600_000),
@@ -12,7 +14,13 @@ const UNITS: [(char, u64); 4] = [
 /// # Errors
 /// Returns the reason the text is not a positive duration.
 pub(crate) fn parse_duration_ms(text: &str) -> Result<u64, String> {
-    let invalid = || format!("{text:?} is not a duration: write it like 90s, 30m, 6h, 1d or 1h30m");
+    let invalid = || {
+        say!(
+            "{text:?} is not a duration; write it as 90s, 30m, 6h, 1d or 1h30m",
+            "{text:?} não é uma duração; escreva como 90s, 30m, 6h, 1d ou 1h30m",
+            "{text:?} no es una duración; escríbela como 90s, 30m, 6h, 1d o 1h30m"
+        )
+    };
     let mut total: u64 = 0;
     let mut digits = String::new();
     let mut last_rank = None;

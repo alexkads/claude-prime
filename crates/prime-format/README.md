@@ -4,13 +4,19 @@ The format of a flow: it reads the folder, checks every rule before anything run
 
 | File | What it does |
 | --- | --- |
-| [`load.rs`](src/load.rs) | Reads `machine.toml`, the prompts, the rubrics and the Python files |
+| [`load.rs`](src/load.rs) and [`load/step.rs`](src/load/step.rs) | Read `machine.toml`, the prompts, the rubrics and the Python files |
+| [`document.rs`](src/document.rs) | A TOML file that knows the line of each key |
 | [`graph.rs`](src/graph.rs) | Checks how the steps connect |
+| [`paths.rs`](src/paths.rs) | Follows the paths of the flow and refuses one that could not end well |
 | [`types.rs`](src/types.rs) | The types of parameters, outputs and records, and the check of a value |
 | [`params.rs`](src/params.rs) | The parameters of a run: given values and defaults |
 | [`emit.rs`](src/emit.rs) | Checks what a step delivers |
 | [`library.rs`](src/library.rs) | Finds the flows in a list of folders |
 | [`machine.rs`](src/machine.rs) | The flow once it is read |
+| [`suggest.rs`](src/suggest.rs) | The name the person probably meant |
+| [`language.rs`](src/language.rs) | `say!`, which picks the text in the language of the request |
+
+Reading never stops at the first problem: each one is kept with its file and line, and they all come together. What depends on a part that could not be read is not judged.
 
 ## Where it came from
 

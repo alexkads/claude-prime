@@ -254,6 +254,67 @@ fn one_agent_per_item_with_parallel_and_item_limits() {
     c.agent("1.0.1", json!({ "score": "A", "weight": 1 }));
     let prompt = c.actions[0]["prompt"].as_str().unwrap();
     assert!(prompt.contains("A\n\nB\n\nC") && prompt.contains("[1,2,3]"));
+    c.agent("2.0.1", json!({ "text": "done" }));
+    let notice = c.r["notice"].as_str().unwrap();
+    assert!(
+        notice.contains("each: 1 of 4 items were left out, because max = 3"),
+        "{notice}"
+    );
+}
+
+#[test]
+fn an_optional_output_may_stay_out() {
+    let mut c = Scene::new(
+        "",
+        r#"
+[states.one]
+entry = true
+agent = { prompt = "p.md" }
+outputs = { text = "text", risk = { type = "text?", description = "What may break." } }
+next = "two"
+
+[states.two]
+kind = "python"
+run = "nodes/n.py:f"
+inputs = { risk = "one.risk?" }
+outputs = { note = "text?" }
+next = "three"
+
+[states.three]
+agent = { prompt = "p.md" }
+inputs = { note = "two.note?" }
+outputs = { link = "text?" }
+"#,
+    );
+    let prompt = c.actions[0]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("- `risk`: text. What may break. (optional"));
+    assert!(prompt.contains("Without the delivery the step fails"));
+    c.agent("0.0.1", json!({ "text": "ok", "risk": null }));
+    assert_eq!(c.actions[0]["inputs"], json!({ "risk": null }));
+    c.python("1.0.1", json!({ "note": null }));
+    let prompt = c.actions[0]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("### note\n\n(no value)"));
+    assert!(!prompt.contains("Without the delivery"));
+    c.end("2.0.1", "");
+    assert_eq!(c.status(), "completed");
+}
+
+#[test]
+fn what_the_model_reads_stays_in_english() {
+    prime_format::language::choose("pt-BR");
+    let mut c = Scene::new("", ONE);
+    assert!(
+        c.actions[0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("- `text`: text")
+    );
+    let refusal = c.deliver("0.0.1", json!({ "txet": "ok" })).unwrap();
+    assert!(refusal.contains("not an output of this step"), "{refusal}");
+    assert!(crate::text::summary(&c.machine).contains("Etapas:"));
+    c.end("0.0.1", "");
+    assert!(c.r["notice"].as_str().unwrap().contains("sem entregar"));
+    prime_format::language::choose("en");
 }
 
 #[test]
