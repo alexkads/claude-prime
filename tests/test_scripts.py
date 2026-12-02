@@ -54,6 +54,26 @@ class Repl(unittest.TestCase):
         r = self.rodar("x + 1")
         self.assertEqual((r["saida"], r["erro"], r["novo"]), ("42\n", None, False))
 
+    def avisos(self, limite=10):
+        estado = chamar("repl.py", "aguardar", sessao=self.sessao, limite=limite)["estado"]
+        return estado, chamar("repl.py", "colher", sessao=self.sessao)["avisos"]
+
+    def test_bash_que_termina_depois_da_celula_avisa_uma_vez(self):
+        r = self.rodar("p = bash('sleep 1; echo pronto; exit 3')")
+        self.assertEqual(r["pendentes"], 1)
+        self.assertEqual(self.avisos(limite=0.2), ("rodando", []))
+        estado, (aviso,) = self.avisos()
+        self.assertEqual((estado, aviso["codigo"], aviso["saida"]), ("pronto", 3, "pronto\n"))
+        self.assertEqual(self.avisos(), ("nada", []))
+
+    def test_resultado_ja_visto_nao_avisa(self):
+        self.assertEqual(self.rodar("bash('true').esperar()")["pendentes"], 0)
+        self.assertEqual(self.rodar("bash('sleep 60').parar()")["pendentes"], 0)
+        self.rodar("p = bash('true')\nq = bash('sleep 1')")
+        self.assertEqual(chamar("repl.py", "aguardar", sessao=self.sessao, limite=10)["estado"], "pronto")
+        self.assertEqual(self.rodar("p.codigo, q.esperar().codigo")["pendentes"], 0)
+        self.assertEqual(self.avisos(), ("nada", []))
+
     def test_erro_mostra_a_linha_e_mantem_as_variaveis(self):
         r = self.rodar("x = 7\n1 / 0")
         self.assertIn("ZeroDivisionError", r["erro"])

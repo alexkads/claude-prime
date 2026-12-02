@@ -1,6 +1,8 @@
 """Cliente do REPL. Lê um pedido em JSON no stdin e escreve a resposta em JSON no stdout.
 
   repl.py executar   {"sessao", "agente", "codigo", "limite", "pai", "pasta"}
+  repl.py aguardar   {"sessao", "limite"}   espera um bash() terminar sem o modelo ver
+  repl.py colher     {"sessao"}   entrega os avisos prontos e os apaga
   repl.py encerrar   {"sessao"}   fecha todos os REPLs da sessão
 """
 import fcntl
@@ -100,8 +102,46 @@ def matar(raiz):
             pass
 
 
+def raiz_de(pedido):
+    return os.path.join(base(), "%s-%s" % (curto(pedido["sessao"]), curto(pedido.get("agente") or "")))
+
+
+def kernel_vivo(raiz):
+    try:
+        with open(raiz + ".pid") as f:
+            os.kill(int(f.read()), 0)
+        return True
+    except (FileNotFoundError, ValueError, ProcessLookupError):
+        return False
+
+
+def aguardar(pedido):
+    raiz = raiz_de(pedido)
+    prazo = time.monotonic() + pedido["limite"]
+    while time.monotonic() < prazo:
+        esperando = glob.glob(os.path.join(raiz, "aviso-*.espera"))
+        if glob.glob(os.path.join(raiz, "aviso-*.json")):
+            return {"estado": "pronto"}
+        if not esperando or not kernel_vivo(raiz):
+            return {"estado": "nada"}
+        time.sleep(0.5)
+    return {"estado": "rodando"}
+
+
+def colher(pedido):
+    avisos = []
+    for arquivo in sorted(glob.glob(os.path.join(raiz_de(pedido), "aviso-*.json")), key=os.path.getmtime):
+        try:
+            with open(arquivo, encoding="utf-8") as f:
+                avisos.append(json.load(f))
+            os.unlink(arquivo)
+        except FileNotFoundError:
+            pass  # o código viu o resultado neste instante
+    return {"avisos": avisos}
+
+
 def executar(pedido):
-    raiz = os.path.join(base(), "%s-%s" % (curto(pedido["sessao"]), curto(pedido.get("agente") or "")))
+    raiz = raiz_de(pedido)
     conexao, novo = abrir(raiz, pedido)
     limite = pedido["limite"]
     with conexao:
@@ -135,7 +175,7 @@ def encerrar(pedido):
 def main():
     # Interrompido pelo Claude Code: sair fecha a conexão, e o kernel interrompe a célula.
     signal.signal(signal.SIGTERM, lambda *_: os._exit(143))
-    acao = {"executar": executar, "encerrar": encerrar}[sys.argv[1]]
+    acao = {"executar": executar, "aguardar": aguardar, "colher": colher, "encerrar": encerrar}[sys.argv[1]]
     try:
         resposta = acao(json.load(sys.stdin))
     except (OSError, RuntimeError) as erro:

@@ -1,0 +1,6 @@
+{
+  "name": "claude-prime",
+  "description": "Modo de trabalho do Prime Agent no Claude Code",
+  "owner": { "name": "alexkads" },
+  "plugins": [{ "name": "prime", "source": "./" }]
+}

@@ -23,6 +23,10 @@ function motor(on: On, responder: (c: Chamada) => unknown) {
   on('session.cwd', () => ({ value: '/projeto' }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '42' } }))
   on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn' as const, usage: null }
+  })
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('prompt.submit', (_, e) => {
     enviados.push(e.text)
@@ -55,9 +59,17 @@ const comando = ($: Engine, command: string, args: string) =>
 
 let turno = 0
 
-async function fimDoTurno($: Engine, relogio: { settle: () => Promise<void> }, reason: 'answer' | 'aborted' = 'answer') {
+async function fimDoTurno($: Engine, relogio: { settle: () => Promise<void> }, reason: 'answer' | 'aborted' = 'answer', respostas = 1) {
   await relogio.settle()
   turno += 1
+  await $.turn.start({ turnId: `t${turno}`, text: '' })
+
+  for (let index = 0; index < respostas; index += 1) {
+    for await (const _ of $.turn.step({ turnId: `t${turno}`, index, model: 'm', messageCount: 1 })) {
+      // só consome
+    }
+  }
+
   await $.turn.complete({
     answer: 'ok',
     durationMs: 1,
@@ -67,8 +79,8 @@ async function fimDoTurno($: Engine, relogio: { settle: () => Promise<void> }, r
     usage: {
       input_tokens: 10,
       output_tokens: 90,
-      cache_read_input_tokens: 0,
-      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 5000,
+      cache_creation_input_tokens: 400,
       model: 'm',
     },
   })
@@ -81,10 +93,10 @@ const aprova = { repetido: false, passou: true, codigo: 0, saida: '', marca: 'm'
 test('lê as opções do /autonomo', () => {
   expect(lerPedido('--rodadas 5 --minutos 10 corrija o --flag')).toEqual({
     tarefa: 'corrija o --flag',
-    limites: { rodadas: 5, minutos: 10, tokens: 80_000 },
+    limites: { rodadas: 5, turnos: 12, minutos: 10, tokens: 80_000 },
   })
   expect(lerPedido('--rodadas zero')).toHaveProperty('erro')
-  expect(lerPedido('--turnos 3')).toHaveProperty('erro')
+  expect(lerPedido('--voltas 3')).toHaveProperty('erro')
 })
 
 test('a ferramenta python devolve a saída e o erro', async ($, on) => {
@@ -136,12 +148,43 @@ test('para no limite de rodadas e pede só o resumo', async ($, on) => {
   expect(enviados[2]).toContain('Não comece trabalho novo')
 })
 
+test('conta as respostas do modelo e os tokens, menos a leitura do cache', async ($, on) => {
+  const { enviados, relogio } = motor(on, () => reprova('m1'))
+  await comando($, 'portao', 'false')
+  await comando($, 'autonomo', '--turnos 5 faça')
+  await fimDoTurno($, relogio, 'answer', 3)
+  expect((await comando($, 'prime', '')).text).toContain('3 de 5 turnos, 500 de 80000 tokens')
+  await fimDoTurno($, relogio, 'answer', 2)
+  expect(enviados).toHaveLength(3)
+  expect(enviados[2]).toContain('5 turnos do modelo usados')
+})
+
+test('avisa quando um bash() termina, só com a conversa parada', async ($, on) => {
+  const aviso = { comando: 'make', codigo: 2, segundos: 9, saida: 'quebrou', arquivo: '/tmp/p.log' }
+  const { enviados, chamadas, relogio } = motor(on, c => {
+    if (c.script === 'repl.py aguardar') {
+      return { estado: 'pronto' }
+    }
+
+    return c.script === 'repl.py colher' ? { avisos: [aviso] } : { saida: '', erro: null, pendentes: c.pedido.codigo === 'b' ? 1 : 0 }
+  })
+  await $.tool.call({ tool: 'mcp__prime__python', codigo: 'a' })
+  await fimDoTurno($, relogio)
+  expect(chamadas).toHaveLength(1)
+  await $.tool.call({ tool: 'mcp__prime__python', codigo: 'b' })
+  expect(enviados).toHaveLength(0)
+  await fimDoTurno($, relogio)
+  expect(enviados).toHaveLength(1)
+  expect(enviados[0]).toContain('`make` saiu com 2')
+  expect(enviados[0]).toContain('quebrou')
+})
+
 test('sem mudança nos arquivos, a tentativa conta até esgotar o portão', async ($, on) => {
   const { enviados, chamadas, relogio } = motor(on, c =>
     c.pedido.anterior === 'm1' ? { repetido: true, marca: 'm1' } : reprova('m1'),
   )
   await comando($, 'portao', 'false')
-  await comando($, 'autonomo', '--rodadas 50 faça')
+  await comando($, 'autonomo', '--rodadas 50 --turnos 50 faça')
 
   for (let i = 0; i < 6; i += 1) {
     await fimDoTurno($, relogio)

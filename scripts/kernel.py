@@ -6,6 +6,7 @@ uma por vez, na thread principal, para que o limite de tempo e o Stop interrompa
 """
 import ast
 import atexit
+import glob
 import json
 import linecache
 import os
@@ -21,6 +22,7 @@ import traceback
 import types
 
 LIMITE_SAIDA = 12000
+FIM_NO_AVISO = 2000
 
 
 class TempoEsgotado(BaseException):
@@ -33,6 +35,8 @@ class Processo:
     def __init__(self, comando, numero, pasta, cwd):
         self.comando = comando
         self.arquivo = os.path.join(pasta, "processo-%d.log" % numero)
+        self._aviso = os.path.join(pasta, "aviso-%d" % numero)
+        self._inicio = time.monotonic()
         with open(self.arquivo, "wb") as saida:
             self._p = subprocess.Popen(
                 ["/bin/bash", "-c", comando],
@@ -40,11 +44,40 @@ class Processo:
                 cwd=cwd, start_new_session=True,
             )
         self.pid = self._p.pid
+        self._por_avisar = True
+        open(self._aviso + ".espera", "w").close()
+
+    def _visto(self):
+        """O código já tem o resultado: não há o que avisar."""
+        self._por_avisar = False
+        for fim in (".espera", ".json"):
+            try:
+                os.unlink(self._aviso + fim)
+            except FileNotFoundError:
+                pass
+
+    def _avisar(self):
+        """Se terminou, deixa o aviso em arquivo para o mod colher."""
+        if not self._por_avisar or self._p.poll() is None:
+            return
+        self._por_avisar = False
+        with open(self.arquivo, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - FIM_NO_AVISO))
+            fim = f.read().decode("utf-8", "replace")
+        with open(self._aviso + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"comando": self.comando, "codigo": self._p.returncode, "saida": fim,
+                       "segundos": round(time.monotonic() - self._inicio), "arquivo": self.arquivo}, f)
+        # O .json aparece antes de o .espera sumir: quem olha nunca vê os dois faltando.
+        os.replace(self._aviso + ".tmp", self._aviso + ".json")
+        os.unlink(self._aviso + ".espera")
 
     @property
     def codigo(self):
         """Código de saída, ou None enquanto roda."""
-        return self._p.poll()
+        codigo = self._p.poll()
+        if codigo is not None:
+            self._visto()
+        return codigo
 
     @property
     def saida(self):
@@ -55,11 +88,13 @@ class Processo:
         """Espera terminar e devolve o próprio processo. Estourado o prazo, ele segue rodando."""
         try:
             self._p.wait(segundos)
+            self._visto()
         except subprocess.TimeoutExpired:
             pass
         return self
 
     def parar(self):
+        self._visto()
         for sinal in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(self.pid, sinal)
@@ -83,6 +118,7 @@ class Kernel:
         self.numero = 0
         self.processos = []
         self.rodando = False
+        self.em_celula = threading.Lock()  # presa, o código ainda pode ver os resultados sozinho
         self.ultimo_uso = time.monotonic()
         self.modulo = types.ModuleType("__main__")
         self.modulo.__dict__.update(bash=self.bash, processos=self.processos)
@@ -108,7 +144,15 @@ class Kernel:
     def vigiar(self):
         """Sai quando o Claude Code acaba, ou quando um REPL de subagente fica parado."""
         while True:
-            time.sleep(2)
+            time.sleep(0.5)
+            if self.em_celula.acquire(blocking=False):
+                try:
+                    for p in self.processos:
+                        p._avisar()
+                except OSError:
+                    traceback.print_exc()
+                finally:
+                    self.em_celula.release()
             parado = time.monotonic() - self.ultimo_uso
             vencido = self.ocioso and not self.rodando and parado > self.ocioso
             if vencido or not vivo(self.pai):
@@ -193,11 +237,16 @@ class Kernel:
 
         vigia = threading.Thread(target=interromper_se_desligar, daemon=True)
         vigia.start()
-        try:
-            resposta = self.capturar(pedido["codigo"], pedido["limite"])
-        finally:
-            fim.set()
-            vigia.join()
+        with self.em_celula:
+            antes = len(self.processos)
+            try:
+                resposta = self.capturar(pedido["codigo"], pedido["limite"])
+            finally:
+                fim.set()
+                vigia.join()
+            for p in self.processos[antes:]:
+                p.codigo  # o que começou e acabou nesta célula não gera aviso
+            resposta["pendentes"] = len(glob.glob(os.path.join(self.pasta, "aviso-*")))
         enviar(conexao, resposta)
 
     def servir(self, servidor):

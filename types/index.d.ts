@@ -16,18 +16,23 @@ export type Portao = {
   marca: string | null
 }
 
-export type Limites = { rodadas: number; minutos: number; tokens: number }
+/** `turnos` conta respostas do modelo, como no Prime Agent; `rodadas`, mensagens de continuação. */
+export type Limites = { rodadas: number; turnos: number; minutos: number; tokens: number }
 
 export type Autonomo = {
   /** `esperando`: a mensagem foi enviada e o turno dela ainda não começou. */
   fase: 'parado' | 'esperando' | 'trabalhando' | 'conferindo'
   inicio: number
   rodadas: number
+  turnos: number
   tokens: number
   limites: Limites
   /** Por que parou. */
   motivo: string
 }
+
+/** Um comando de bash() que terminou sem o modelo ver o resultado. */
+export type Aviso = { comando: string; codigo: number; segundos: number; saida: string; arquivo: string }
 
 declare module 'claude-code' {
   interface PluginState {

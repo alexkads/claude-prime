@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PromptOrigin, Register } from 'claude-code'
 
-import type { Portao, Prova } from '../types'
+import type { Aviso, Portao, Prova } from '../types'
 import {
   andamento,
   INSTRUCOES,
@@ -10,6 +10,7 @@ import {
   NOVAS_TENTATIVAS,
   resumo,
   sinal,
+  textoAvisos,
   textoContinuar,
   textoEncerrar,
   textoInicial,
@@ -22,13 +23,15 @@ const MAXIMO_CELULA = 540
 
 const meta = atom({ plugin: 'prime', key: 'meta' } as const, null, { shape: 'meta-1' })
 const portoes = atom({ plugin: 'prime', key: 'portoes' } as const, [], { shape: 'portoes-1' })
-const autonomo = atom({ plugin: 'prime', key: 'autonomo' } as const, null, { shape: 'autonomo-1' })
+const autonomo = atom({ plugin: 'prime', key: 'autonomo' } as const, null, { shape: 'autonomo-2' })
 
 type Resposta = {
   saida: string
   erro?: string | null
   arquivo?: string | null
   novo?: boolean
+  /** Quantos bash() ainda vão gerar aviso. */
+  pendentes?: number
 }
 
 type ResultadoPortao =
@@ -37,6 +40,13 @@ type ResultadoPortao =
 
 /** Muda a cada mensagem do usuário: uma conferência começada antes dela é descartada. */
 let mensagens = 0
+
+/** Respostas do modelo no turno da conversa principal. */
+let respostas = { turno: '', total: 0 }
+
+let emTurno = false
+let temPendentes = false
+let vigiando = false
 
 async function python<T>($: EngineInterface, argumentos: string[], pedido: unknown, segundos: number): Promise<T> {
   const script = `${$.plugin.root}/scripts/${argumentos[0]}`
@@ -55,6 +65,39 @@ async function python<T>($: EngineInterface, argumentos: string[], pedido: unkno
 
 async function encerrarRepl($: EngineInterface, sessao: string): Promise<void> {
   await python($, ['repl.py', 'encerrar'], { sessao }, 20)
+}
+
+/** Com a conversa parada, espera um bash() do REPL terminar e avisa o modelo. */
+async function vigiarProcessos($: EngineInterface): Promise<void> {
+  if (vigiando || emTurno || !temPendentes) {
+    return
+  }
+
+  vigiando = true
+  const sessao = await $.session.id()
+
+  try {
+    let estado = 'rodando'
+
+    while (estado === 'rodando' && !emTurno) {
+      estado = (await python<{ estado: string }>($, ['repl.py', 'aguardar'], { sessao, limite: 540 }, 600)).estado
+    }
+
+    temPendentes = estado !== 'nada'
+  } finally {
+    vigiando = false
+  }
+
+  // No meio de um turno o modelo ainda pode ver o resultado sozinho: o fim do turno chama de novo.
+  if (emTurno || !temPendentes) {
+    return
+  }
+
+  const { avisos } = await python<{ avisos: Aviso[] }>($, ['repl.py', 'colher'], { sessao }, 20)
+
+  if (avisos.length > 0) {
+    await $.prompt.submit({ text: textoAvisos(avisos) })
+  }
 }
 
 /** Roda os portões em ordem e para no primeiro que falha, que é devolvido. */
@@ -125,13 +168,13 @@ async function enviar($: EngineInterface, text: string): Promise<void> {
   await update($, autonomo, a => (a?.fase === 'esperando' ? { ...a, fase: 'trabalhando' as const } : a))
 }
 
-async function depoisDoTurno($: EngineInterface, tokens: number): Promise<void> {
+async function depoisDoTurno($: EngineInterface, turnos: number, tokens: number): Promise<void> {
   const vez = mensagens
   let ligado = false
   await update($, autonomo, a => {
     ligado = a?.fase === 'trabalhando'
 
-    return a && ligado ? { ...a, fase: 'conferindo' as const, tokens: a.tokens + tokens } : a
+    return a && ligado ? { ...a, fase: 'conferindo' as const, turnos: a.turnos + turnos, tokens: a.tokens + tokens } : a
   })
 
   if (!ligado) {
@@ -211,7 +254,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'python',
       description:
-        'Executa código num REPL Python persistente: variáveis, imports e funções ficam entre as chamadas. Mostra o que foi impresso e o valor da última expressão. Saída grande volta cortada, com o caminho do arquivo completo. bash("comando") inicia um processo em segundo plano, com .codigo, .saida, .esperar(s) e .parar().',
+        'Executa código num REPL Python persistente: variáveis, imports e funções ficam entre as chamadas. Mostra o que foi impresso e o valor da última expressão. Saída grande volta cortada, com o caminho do arquivo completo. bash("comando") inicia um processo em segundo plano, com .codigo, .saida, .esperar(s) e .parar(); se terminar sem você ver, um aviso chega no fim do turno.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -263,7 +306,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'autonomo',
       description: 'Trabalha sem perguntar até a meta, os portões ou um limite',
-      argumentHint: '[--rodadas N] [--minutos N] [--tokens N] [tarefa] | parar',
+      argumentHint: '[--rodadas N] [--turnos N] [--minutos N] [--tokens N] [tarefa] | parar',
       immediate: true,
     })
     await $.command.register({
@@ -301,6 +344,11 @@ export const register: Register = on => {
         },
         600,
       )
+
+      if (e.agentId === undefined) {
+        temPendentes = (r.pendentes ?? 0) > 0
+      }
+
       const texto = [
         r.novo && '[REPL novo: nenhuma variável de antes]',
         r.saida.trimEnd(),
@@ -442,6 +490,7 @@ export const register: Register = on => {
       fase: 'esperando' as const,
       inicio,
       rodadas: 0,
+      turnos: 0,
       tokens: 0,
       limites: pedido.limites,
       motivo: '',
@@ -450,9 +499,9 @@ export const register: Register = on => {
     const texto = textoInicial(pedido.tarefa, metaAtual, await read($, portoes))
     // Num timer: dentro de command.run o motor recusa prompt.submit, que esperaria este comando acabar.
     $.clock.after(0, () => void enviar($, texto).catch(erro => parar($, mensagemDe(erro))))
-    const { rodadas, minutos, tokens } = pedido.limites
+    const { rodadas, turnos, minutos, tokens } = pedido.limites
 
-    return { text: `Autônomo ligado. Limites: ${rodadas} rodadas, ${minutos} minutos, ${tokens} tokens. Para parar: /autonomo parar.` }
+    return { text: `Autônomo ligado. Limites: ${rodadas} rodadas, ${turnos} turnos, ${minutos} minutos, ${tokens} tokens. Para parar: /autonomo parar.` }
   })
 
   on('command.run', { command: 'prime' }, async ($, e) => {
@@ -475,6 +524,24 @@ export const register: Register = on => {
     return next(e)
   })
 
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) {
+      emTurno = true
+    }
+
+    return next(e)
+  })
+
+  on('turn.step', async function* ($, e, next) {
+    const resposta = yield* next(e)
+
+    if (e.agentId === undefined && resposta.stopReason !== null) {
+      respostas = { turno: e.turnId, total: respostas.turno === e.turnId ? respostas.total + 1 : 1 }
+    }
+
+    return resposta
+  })
+
   on('turn.complete', async ($, e, next) => {
     const fim = await next(e)
 
@@ -482,10 +549,16 @@ export const register: Register = on => {
       return fim
     }
 
+    emTurno = false
+    void vigiarProcessos($).catch(erro => $.ui.toast(`prime: não deu para vigiar o bash(): ${mensagemDe(erro)}`))
+
     if (e.reason === 'answer') {
-      const tokens = (e.usage?.input_tokens ?? 0) + (e.usage?.output_tokens ?? 0)
+      const turnos = respostas.turno === e.turnId ? respostas.total : 0
+      // Como no Prime Agent: só a leitura do cache fica de fora, por ser contexto repetido.
+      const tokens =
+        (e.usage?.input_tokens ?? 0) + (e.usage?.output_tokens ?? 0) + (e.usage?.cache_creation_input_tokens ?? 0)
       // Sem await: os portões podem levar minutos e não devem segurar o fim do turno.
-      void depoisDoTurno($, tokens).catch(erro => parar($, mensagemDe(erro)))
+      void depoisDoTurno($, turnos, tokens).catch(erro => parar($, mensagemDe(erro)))
     } else {
       await parar($, e.reason === 'aborted' ? 'turno interrompido' : 'o turno terminou com erro')
     }
