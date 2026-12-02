@@ -79,3 +79,7 @@ Depois de mudar o código, suba a `version` em `.claude-plugin/plugin.json`, env
 Para testar sem instalar: `claude --plugin-dir <pasta deste repositório>`. Os tipos em `.claude-plugin/types/` são gerados pelo Claude Code quando ele carrega o mod.
 
 Testes: `cargo test`, `python3 tests/test_scripts.py` e `claude plugin test .`
+
+## Licença
+
+[MIT](LICENSE). O `pa-factory`, usado pelos fluxos, é do Prime Agent e também é MIT.
