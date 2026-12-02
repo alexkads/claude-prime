@@ -1,68 +1,68 @@
-export type Prova = { requisito: string; prova: string }
+export type Evidence = { requirement: string; proof: string }
 
-export type Meta = {
-  objetivo: string
-  status: 'ativa' | 'pausada' | 'concluida'
-  provas: Prova[]
+export type Objective = {
+  text: string
+  status: 'active' | 'paused' | 'completed'
+  evidence: Evidence[]
 }
 
-export type Portao = {
-  comando: string
-  /** null enquanto não rodou. */
-  passou: boolean | null
-  falhas: number
-  saida: string
-  /** Resumo do workspace na última rodada; igual, o portão não roda de novo. */
-  marca: string | null
+export type Gate = {
+  command: string
+  /** null until it has run. */
+  passed: boolean | null
+  failures: number
+  output: string
+  /** Digest of the workspace in the last run; if it is the same, the gate does not run again. */
+  fingerprint: string | null
 }
 
-/** `turnos` conta respostas do modelo, como no Prime Agent; `rodadas`, mensagens de continuação. */
-export type Limites = { rodadas: number; turnos: number; minutos: number; tokens: number }
+/** `turns` counts model responses, as in Prime Agent; `rounds`, continuation messages. */
+export type Limits = { rounds: number; turns: number; minutes: number; tokens: number }
 
-export type Autonomo = {
-  /** `esperando`: a mensagem foi enviada e o turno dela ainda não começou. */
-  fase: 'parado' | 'esperando' | 'trabalhando' | 'conferindo'
-  inicio: number
-  rodadas: number
-  turnos: number
+export type Autonomous = {
+  /** `waiting`: the message was sent and its turn has not begun yet. */
+  phase: 'stopped' | 'waiting' | 'working' | 'checking'
+  startedAt: number
+  rounds: number
+  turns: number
   tokens: number
-  limites: Limites
-  /** Por que parou. */
-  motivo: string
+  limits: Limits
+  /** Why it stopped. */
+  reason: string
 }
 
-/** Um comando de bash() que terminou sem o modelo ver o resultado. */
-export type Aviso = { comando: string; codigo: number; segundos: number; saida: string; arquivo: string }
+/** A bash() command that ended without the model seeing the result. */
+export type Notice = { command: string; code: number; seconds: number; output: string; file: string }
 
-/** Como um fluxo está, na forma em que o programa em Rust responde. */
-export type Visao = {
-  fluxo: string
-  situacao: 'rodando' | 'pausado' | 'concluido' | 'falhou' | 'parado'
-  motivo: string
-  etapas: {
+/** How a flow is doing, in the shape the Rust program answers. */
+export type View = {
+  flow: string
+  status: 'running' | 'paused' | 'completed' | 'failed' | 'stopped'
+  reason: string
+  steps: {
     id: string
-    andamento: 'espera' | 'fila' | 'rodando' | 'feito' | 'falhou' | 'parado'
-    vezes: number
-    prontos: number
-    itens: number
+    progress: 'waiting' | 'queued' | 'running' | 'done' | 'failed' | 'stopped'
+    times: number
+    done: number
+    items: number
   }[]
 }
 
-export type Fluxo = {
-  /** A pasta da execução. */
-  execucao: string
-  /** Os subagentes desta execução. */
-  agentes: string[]
-  visao: Visao
+export type Flow = {
+  /** The folder of the run. */
+  run: string
+  /** The subagents of this run. */
+  agents: string[]
+  view: View
 }
 
 declare module 'claude-code' {
   interface PluginState {
     prime: {
-      meta: Shaped<Meta | null>
-      portoes: Shaped<Portao[]>
-      autonomo: Shaped<Autonomo | null>
-      fluxo: Shaped<Fluxo | null>
+      objective: Shaped<Objective | null>
+      gates: Shaped<Gate[]>
+      autonomous: Shaped<Autonomous | null>
+      flow: Shaped<Flow | null>
     }
   }
 }

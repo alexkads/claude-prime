@@ -53,8 +53,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "prime-fluxo"
-version = "0.3.0"
+name = "prime-flow"
+version = "0.5.0"
 dependencies = [
  "pa-factory",
  "serde",

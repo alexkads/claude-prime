@@ -1,0 +1,230 @@
+# How to create a flow
+
+A flow is a folder with a `machine.toml` file that describes the steps. Each step is a Claude **subagent** or a **Python function**. The outputs of one step become inputs of the next ones.
+
+Use a flow when the same work repeats and has clear steps. For a one-off task, asking Claude directly is simpler.
+
+## Where to put it
+
+The mod looks in this order, and the first one with that name wins:
+
+1. `.claude/flows/<name>/`, in the project;
+2. `~/.claude/flows/<name>/`, for all your projects;
+3. [`flows/`](../flows), which comes with the mod.
+
+## A complete example
+
+This flow summarizes each Markdown file in a folder and joins everything in a single text:
+
+```text
+.claude/flows/summarize-texts/
+├── machine.toml
+├── nodes/
+│   └── files.py
+└── prompts/
+    ├── join.md
+    └── summarize.md
+```
+
+`machine.toml`:
+
+```toml
+format = 1
+name = "summarize-texts"
+version = 1
+description = "Summarizes each Markdown file in a folder and joins the summaries"
+
+[params]
+folder = { type = "text", default = ".", description = "Folder with the files" }
+
+[states.find]
+entry = true
+kind = "python"
+run = "nodes/files.py:find"
+outputs = { files = "list[text]" }
+next = "summarize"
+
+[states.summarize]
+agent = { prompt = "prompts/summarize.md", model = "haiku" }
+inputs = { file = "find.files" }
+outputs = { summary = "text" }
+foreach = { over = "file", max = 5 }
+retries = 1
+next = "join"
+
+[states.join]
+agent = { prompt = "prompts/join.md", model = "haiku" }
+inputs = { summaries = "summarize.summary" }
+outputs = { text = "text" }
+```
+
+`nodes/files.py`:
+
+```python
+from pathlib import Path
+
+
+def find(inputs):
+    found = sorted(str(p) for p in Path(inputs["folder"]).glob("*.md"))
+    if not found:
+        raise ValueError("no .md file in the folder")
+    return {"files": found[:5]}
+```
+
+`prompts/summarize.md`:
+
+```markdown
+Read the file `{{file}}` and summarize it in up to three sentences. Do not change anything.
+```
+
+`prompts/join.md`:
+
+```markdown
+Join these summaries in a short text, without repeating ideas:
+
+{{summaries}}
+```
+
+Check it first, then run it:
+
+```text
+/flow check summarize-texts
+/flow run summarize-texts folder=docs
+```
+
+What happens:
+
+1. `find` runs in Python and returns the list of files.
+2. `summarize` runs once for each item of the list, with the subagents in parallel.
+3. `join` starts when all of them have finished and receives every summary.
+4. The result of the last step arrives in the conversation.
+
+## Parameters
+
+Parameters live in `[params]` and are filled in on the command line, as `name=value`. A value goes up to the next `name=`, so it can have spaces. If only one parameter is required, you can write the value directly, without the name.
+
+Every parameter can be used in the prompts, as `{{folder}}`, and reaches the Python functions.
+
+## Types
+
+| Type | Value |
+| --- | --- |
+| `text` | Text |
+| `int`, `float`, `bool` | Whole number, number, true or false |
+| `file` | Path of a file. The mod keeps a copy of the file a subagent delivers |
+| `json` | Any JSON value |
+| `enum(accept, redo)` | One of the values in the list |
+| `list[text]` | List of another type |
+| `finding` | A record of yours, declared in `[types.finding]` |
+
+A record:
+
+```toml
+[types.finding]
+file = "text"
+line = "int"
+problem = "text"
+```
+
+Every output is required. A subagent delivers its outputs through the `deliver` tool. If a type is wrong, the delivery is refused with the reason, and the subagent fixes it right away.
+
+## What a step can have
+
+| Field | What it is for |
+| --- | --- |
+| `entry = true` | It is the first step |
+| `agent` | Subagent step: `prompt` and, if you want, `model` and `rubric` |
+| `kind = "python"` and `run` | Python step: `file.py:function`. The function receives a `dict` and returns another |
+| `inputs` | Where each input comes from: `step.output`. With `?` at the end, the input may not exist yet |
+| `outputs` | The outputs and their types |
+| `next` | The next step, or a list of steps that start together |
+| `join` | Waits for every step in the list before starting |
+| `route` | Chooses the next step by the value of an `enum` output |
+| `foreach` | Runs once per item of a list, up to `max` items |
+| `retries` | How many times to try again after a failure |
+| `budget` | Maximum time for the step, such as `"10m"` |
+| `max_entries` | How many times the step can repeat in a loop |
+| `failure_policy` | What to do when the step fails for good |
+
+`model` accepts `haiku`, `sonnet`, `opus`, `fable` or a `claude-*` id. Without it, the default subagent model applies.
+
+`failure_policy` accepts:
+
+- `escalate` (default): pauses the flow and waits for you to use `/flow resume`;
+- `fail_fast`: ends the flow;
+- `continue`: goes on without the outputs of that step.
+
+## Repeating until it is good
+
+With `route`, a step can send the work back. Here one subagent writes and another judges, three times at most:
+
+```toml
+format = 1
+name = "write-and-judge"
+version = 1
+description = "Writes a text and redoes it until the judge accepts"
+
+[params]
+topic = { type = "text" }
+
+[states.write]
+entry = true
+agent = { prompt = "prompts/write.md", model = "haiku" }
+inputs = { changes = "judge.changes?" }
+outputs = { text = "text" }
+max_entries = 3
+next = "judge"
+
+[states.judge]
+agent = { prompt = "prompts/judge.md", model = "haiku" }
+inputs = { text = "write.text" }
+outputs = { decision = "enum(accept, redo)", changes = "text" }
+max_entries = 3
+route = { on = "decision", accept = "publish", redo = "write" }
+
+[states.publish]
+kind = "python"
+run = "nodes/publish.py:publish"
+inputs = { text = "write.text" }
+outputs = { final = "text" }
+```
+
+## Rubric
+
+A rubric gives a subagent the rules to judge by. Point to the file in `agent`, with `rubric = "rubrics/review.toml"`:
+
+```toml
+[[rule]]
+id = "correctness"
+check = "Is there a concrete case in which the new code gives a wrong result?"
+default = "blocker"
+```
+
+`default` is the severity: `blocker`, `major`, `minor` or `nit`. There is an example in use in [`review-changes`](../flows/review-changes).
+
+## Limits
+
+The limits of the whole flow live in `[run]`:
+
+| Field | What it limits | Default |
+| --- | --- | --- |
+| `max_parallel` | Steps at the same time | 8 |
+| `max_children` | Subagents per run | 50 |
+| `budget` | Total time | no limit |
+| `failure_policy` | Policy of the steps that do not state their own | `escalate` |
+
+A Python step has 60 seconds by default and 9 minutes at most. When a limit of the flow runs out, the flow pauses, and `/flow resume` gives it another quota.
+
+## What does not work here
+
+The format is the one of [`pa-factory`](https://github.com/PrimeIntellect-ai/prime-agent/tree/e955fba0803be8450ade01644e3d8082052ae763/crates/pa-factory), from Prime Agent, but not everything it has exists in this mod:
+
+- `resident` and `thinking`;
+- flows in `MACHINE.md`;
+- models other than Claude.
+
+`/flow check` refuses the flow and says what the problem is.
+
+## Before running someone else's flow
+
+Python steps run without asking for permission, with the same access you have on the computer. Read the `.py` files first.

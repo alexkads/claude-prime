@@ -1,8 +1,8 @@
-"""REPL Python persistente: um processo por sessão (e por subagente).
+"""Persistent Python REPL: one process per session (and per subagent).
 
-Escuta num socket Unix. Cada conexão traz uma célula em JSON e recebe duas linhas:
-{"inicio": n} quando a célula começa e o resultado quando termina. As células rodam
-uma por vez, na thread principal, para que o limite de tempo e o Stop interrompam.
+Listens on a Unix socket. Each connection brings one cell as JSON and gets two lines back:
+{"start": n} when the cell begins, and the result when it ends. Cells run one at a time, on the
+main thread, so that the time limit and Stop can interrupt them.
 """
 import ast
 import atexit
@@ -21,83 +21,83 @@ import time
 import traceback
 import types
 
-LIMITE_SAIDA = 12000
-FIM_NO_AVISO = 2000
+MAX_OUTPUT = 12000
+TAIL_IN_NOTICE = 2000
 
 
-class TempoEsgotado(BaseException):
+class TimeLimit(BaseException):
     pass
 
 
-class Processo:
-    """Comando iniciado por bash(). A saída vai para um arquivo, não para o contexto."""
+class Process:
+    """A command started by bash(). Its output goes to a file, not into the context."""
 
-    def __init__(self, comando, numero, pasta, cwd):
-        self.comando = comando
-        self.arquivo = os.path.join(pasta, "processo-%d.log" % numero)
-        self._aviso = os.path.join(pasta, "aviso-%d" % numero)
-        self._inicio = time.monotonic()
-        with open(self.arquivo, "wb") as saida:
+    def __init__(self, command, number, folder, cwd):
+        self.command = command
+        self.file = os.path.join(folder, "process-%d.log" % number)
+        self._notice = os.path.join(folder, "notice-%d" % number)
+        self._start = time.monotonic()
+        with open(self.file, "wb") as output:
             self._p = subprocess.Popen(
-                ["/bin/bash", "-c", comando],
-                stdin=subprocess.DEVNULL, stdout=saida, stderr=subprocess.STDOUT,
+                ["/bin/bash", "-c", command],
+                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                 cwd=cwd, start_new_session=True,
             )
         self.pid = self._p.pid
-        self._por_avisar = True
-        open(self._aviso + ".espera", "w").close()
+        self._unreported = True
+        open(self._notice + ".waiting", "w").close()
 
-    def _visto(self):
-        """O código já tem o resultado: não há o que avisar."""
-        self._por_avisar = False
-        for fim in (".espera", ".json"):
+    def _seen(self):
+        """The code already has the result: nothing to report."""
+        self._unreported = False
+        for end in (".waiting", ".json"):
             try:
-                os.unlink(self._aviso + fim)
+                os.unlink(self._notice + end)
             except FileNotFoundError:
                 pass
 
-    def _avisar(self):
-        """Se terminou, deixa o aviso em arquivo para o mod colher."""
-        if not self._por_avisar or self._p.poll() is None:
+    def _report(self):
+        """Once finished, leaves a notice file for the mod to collect."""
+        if not self._unreported or self._p.poll() is None:
             return
-        self._por_avisar = False
-        with open(self.arquivo, "rb") as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - FIM_NO_AVISO))
-            fim = f.read().decode("utf-8", "replace")
-        with open(self._aviso + ".tmp", "w", encoding="utf-8") as f:
-            json.dump({"comando": self.comando, "codigo": self._p.returncode, "saida": fim,
-                       "segundos": round(time.monotonic() - self._inicio), "arquivo": self.arquivo}, f)
-        # O .json aparece antes de o .espera sumir: quem olha nunca vê os dois faltando.
-        os.replace(self._aviso + ".tmp", self._aviso + ".json")
-        os.unlink(self._aviso + ".espera")
+        self._unreported = False
+        with open(self.file, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - TAIL_IN_NOTICE))
+            end = f.read().decode("utf-8", "replace")
+        with open(self._notice + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"command": self.command, "code": self._p.returncode, "output": end,
+                       "seconds": round(time.monotonic() - self._start), "file": self.file}, f)
+        # The .json appears before the .waiting goes away: whoever looks never finds both missing.
+        os.replace(self._notice + ".tmp", self._notice + ".json")
+        os.unlink(self._notice + ".waiting")
 
     @property
-    def codigo(self):
-        """Código de saída, ou None enquanto roda."""
-        codigo = self._p.poll()
-        if codigo is not None:
-            self._visto()
-        return codigo
+    def code(self):
+        """Exit code, or None while running."""
+        code = self._p.poll()
+        if code is not None:
+            self._seen()
+        return code
 
     @property
-    def saida(self):
-        with open(self.arquivo, encoding="utf-8", errors="replace") as f:
+    def output(self):
+        with open(self.file, encoding="utf-8", errors="replace") as f:
             return f.read()
 
-    def esperar(self, segundos=None):
-        """Espera terminar e devolve o próprio processo. Estourado o prazo, ele segue rodando."""
+    def wait(self, seconds=None):
+        """Waits for the end and returns the process itself. Past the deadline, it keeps running."""
         try:
-            self._p.wait(segundos)
-            self._visto()
+            self._p.wait(seconds)
+            self._seen()
         except subprocess.TimeoutExpired:
             pass
         return self
 
-    def parar(self):
-        self._visto()
-        for sinal in (signal.SIGTERM, signal.SIGKILL):
+    def stop(self):
+        self._seen()
+        for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
-                os.killpg(self.pid, sinal)
+                os.killpg(self.pid, sig)
             except (ProcessLookupError, PermissionError):
                 break
             try:
@@ -108,164 +108,164 @@ class Processo:
         return self
 
     def __repr__(self):
-        estado = "rodando" if self.codigo is None else "saiu com %d" % self.codigo
-        return "<Processo %d %s: %s>" % (self.pid, estado, self.comando[:80])
+        state = "running" if self.code is None else "exited with %d" % self.code
+        return "<Process %d %s: %s>" % (self.pid, state, self.command[:80])
 
 
 class Kernel:
-    def __init__(self, caminho, pasta, pai, ocioso):
-        self.caminho, self.pasta, self.pai, self.ocioso = caminho, pasta, pai, ocioso
-        self.numero = 0
-        self.processos = []
-        self.rodando = False
-        self.em_celula = threading.Lock()  # presa, o código ainda pode ver os resultados sozinho
-        self.ultimo_uso = time.monotonic()
-        self.modulo = types.ModuleType("__main__")
-        self.modulo.__dict__.update(bash=self.bash, processos=self.processos)
-        sys.modules["__main__"] = self.modulo
+    def __init__(self, path, folder, parent, idle):
+        self.path, self.folder, self.parent, self.idle = path, folder, parent, idle
+        self.number = 0
+        self.processes = []
+        self.running = False
+        self.in_cell = threading.Lock()  # while held, the code can still see the results by itself
+        self.last_used = time.monotonic()
+        self.module = types.ModuleType("__main__")
+        self.module.__dict__.update(bash=self.bash, processes=self.processes)
+        sys.modules["__main__"] = self.module
 
-    def bash(self, comando, cwd=None):
-        """Inicia um comando em segundo plano e devolve um Processo."""
-        processo = Processo(comando, len(self.processos) + 1, self.pasta, cwd)
-        self.processos.append(processo)
-        return processo
+    def bash(self, command, cwd=None):
+        """Starts a command in the background and returns a Process."""
+        process = Process(command, len(self.processes) + 1, self.folder, cwd)
+        self.processes.append(process)
+        return process
 
-    def encerrar(self):
-        for p in self.processos:
-            if p.codigo is None:
-                p.parar()
-        for fim in (".sock", ".pid", ".trava"):
+    def shutdown(self):
+        for p in self.processes:
+            if p.code is None:
+                p.stop()
+        for end in (".sock", ".pid", ".lock"):
             try:
-                os.unlink(self.caminho[:-5] + fim)
+                os.unlink(self.path[:-5] + end)
             except FileNotFoundError:
                 pass
-        shutil.rmtree(self.pasta, ignore_errors=True)
+        shutil.rmtree(self.folder, ignore_errors=True)
 
-    def vigiar(self):
-        """Sai quando o Claude Code acaba, ou quando um REPL de subagente fica parado."""
+    def watch(self):
+        """Exits when Claude Code ends, or when the REPL of a subagent sits idle."""
         while True:
             time.sleep(0.5)
-            if self.em_celula.acquire(blocking=False):
+            if self.in_cell.acquire(blocking=False):
                 try:
-                    for p in self.processos:
-                        p._avisar()
+                    for p in self.processes:
+                        p._report()
                 except OSError:
                     traceback.print_exc()
                 finally:
-                    self.em_celula.release()
-            parado = time.monotonic() - self.ultimo_uso
-            vencido = self.ocioso and not self.rodando and parado > self.ocioso
-            if vencido or not vivo(self.pai):
-                self.encerrar()
+                    self.in_cell.release()
+            idle_for = time.monotonic() - self.last_used
+            expired = self.idle and not self.running and idle_for > self.idle
+            if expired or not alive(self.parent):
+                self.shutdown()
                 os._exit(0)
 
-    def ao_sinal(self, numero, _quadro):
-        if numero == signal.SIGTERM:
-            self.encerrar()
+    def on_signal(self, number, _frame):
+        if number == signal.SIGTERM:
+            self.shutdown()
             os._exit(0)
-        if self.rodando:
-            raise TempoEsgotado() if numero == signal.SIGALRM else KeyboardInterrupt()
+        if self.running:
+            raise TimeLimit() if number == signal.SIGALRM else KeyboardInterrupt()
 
-    def executar(self, codigo, limite):
-        nome = "<celula-%d>" % self.numero
-        linecache.cache[nome] = (len(codigo), None, codigo.splitlines(True), nome)
-        ambiente = self.modulo.__dict__
+    def run(self, code, timeout):
+        name = "<cell-%d>" % self.number
+        linecache.cache[name] = (len(code), None, code.splitlines(True), name)
+        namespace = self.module.__dict__
         try:
-            arvore = ast.parse(codigo, nome)
-            final = None
-            if arvore.body and isinstance(arvore.body[-1], ast.Expr):
-                final = ast.Expression(arvore.body.pop().value)
-            self.rodando = True
-            signal.setitimer(signal.ITIMER_REAL, limite)
-            exec(compile(arvore, nome, "exec"), ambiente)
-            if final is not None:
-                valor = eval(compile(final, nome, "eval"), ambiente)
-                if valor is not None:
-                    ambiente["_"] = valor
-                    print(valor if isinstance(valor, str) else repr(valor))
+            tree = ast.parse(code, name)
+            last = None
+            if tree.body and isinstance(tree.body[-1], ast.Expr):
+                last = ast.Expression(tree.body.pop().value)
+            self.running = True
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+            exec(compile(tree, name, "exec"), namespace)
+            if last is not None:
+                value = eval(compile(last, name, "eval"), namespace)
+                if value is not None:
+                    namespace["_"] = value
+                    print(value if isinstance(value, str) else repr(value))
             return None
-        except TempoEsgotado:
-            return "Passou de %g s e foi interrompida. As variáveis continuam." % limite
+        except TimeLimit:
+            return "Ran past %g s and was interrupted. The variables are still there." % timeout
         except KeyboardInterrupt:
-            return "Interrompida. As variáveis continuam."
-        except BaseException as erro:
-            rastro = erro.__traceback__
-            while rastro and rastro.tb_frame.f_code.co_filename == __file__:
-                rastro = rastro.tb_next
-            return "".join(traceback.format_exception(type(erro), erro, rastro)).strip()
+            return "Interrupted. The variables are still there."
+        except BaseException as error:
+            trace = error.__traceback__
+            while trace and trace.tb_frame.f_code.co_filename == __file__:
+                trace = trace.tb_next
+            return "".join(traceback.format_exception(type(error), error, trace)).strip()
         finally:
-            self.rodando = False
+            self.running = False
             signal.setitimer(signal.ITIMER_REAL, 0)
 
-    def capturar(self, codigo, limite):
-        """Desvia os descritores 1 e 2, para pegar também o que os processos filhos escrevem."""
-        arquivo = os.path.join(self.pasta, "celula-%d.txt" % self.numero)
-        guardados = os.dup(1), os.dup(2)
-        with open(arquivo, "wb") as destino:
-            os.dup2(destino.fileno(), 1)
-            os.dup2(destino.fileno(), 2)
+    def capture(self, code, timeout):
+        """Redirects descriptors 1 and 2, to catch what child processes write too."""
+        file = os.path.join(self.folder, "cell-%d.txt" % self.number)
+        saved = os.dup(1), os.dup(2)
+        with open(file, "wb") as target:
+            os.dup2(target.fileno(), 1)
+            os.dup2(target.fileno(), 2)
         try:
-            erro = self.executar(codigo, limite)
+            error = self.run(code, timeout)
         finally:
-            for fluxo in (sys.stdout, sys.stderr):
+            for stream in (sys.stdout, sys.stderr):
                 try:
-                    fluxo.flush()
+                    stream.flush()
                 except (OSError, ValueError):
                     pass
-            os.dup2(guardados[0], 1)
-            os.dup2(guardados[1], 2)
-            for descritor in guardados:
-                os.close(descritor)
-        saida, cortada = ler_cortado(arquivo)
-        if not cortada:
-            os.unlink(arquivo)
-        return {"celula": self.numero, "saida": saida, "erro": erro,
-                "arquivo": arquivo if cortada else None}
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            for fd in saved:
+                os.close(fd)
+        output, truncated = read_truncated(file)
+        if not truncated:
+            os.unlink(file)
+        return {"cell": self.number, "output": output, "error": error,
+                "file": file if truncated else None}
 
-    def atender(self, conexao):
-        pedido = json.loads(conexao.makefile("r", encoding="utf-8").readline())
-        self.numero += 1
-        enviar(conexao, {"inicio": self.numero})
-        fim = threading.Event()
+    def handle(self, connection):
+        request = json.loads(connection.makefile("r", encoding="utf-8").readline())
+        self.number += 1
+        send(connection, {"start": self.number})
+        end = threading.Event()
 
-        def interromper_se_desligar():
-            # O cliente não manda mais nada: ficar legível aqui quer dizer que ele morreu (Stop).
-            while not fim.is_set():
-                if select.select([conexao], [], [], 0.2)[0] and not fim.is_set():
+        def interrupt_on_hangup():
+            # The client sends nothing else: readable here means it died (Stop).
+            while not end.is_set():
+                if select.select([connection], [], [], 0.2)[0] and not end.is_set():
                     os.kill(os.getpid(), signal.SIGINT)
                     return
 
-        vigia = threading.Thread(target=interromper_se_desligar, daemon=True)
-        vigia.start()
-        with self.em_celula:
-            antes = len(self.processos)
+        watcher = threading.Thread(target=interrupt_on_hangup, daemon=True)
+        watcher.start()
+        with self.in_cell:
+            before = len(self.processes)
             try:
-                resposta = self.capturar(pedido["codigo"], pedido["limite"])
+                response = self.capture(request["code"], request["timeout"])
             finally:
-                fim.set()
-                vigia.join()
-            for p in self.processos[antes:]:
-                p.codigo  # o que começou e acabou nesta célula não gera aviso
-            resposta["pendentes"] = len(glob.glob(os.path.join(self.pasta, "aviso-*")))
-        enviar(conexao, resposta)
+                end.set()
+                watcher.join()
+            for p in self.processes[before:]:
+                p.code  # what began and ended in this cell raises no notice
+            response["pending"] = len(glob.glob(os.path.join(self.folder, "notice-*")))
+        send(connection, response)
 
-    def servir(self, servidor):
-        for numero in (signal.SIGINT, signal.SIGALRM, signal.SIGTERM):
-            signal.signal(numero, self.ao_sinal)
-        atexit.register(self.encerrar)
-        threading.Thread(target=self.vigiar, daemon=True).start()
+    def serve(self, server):
+        for number in (signal.SIGINT, signal.SIGALRM, signal.SIGTERM):
+            signal.signal(number, self.on_signal)
+        atexit.register(self.shutdown)
+        threading.Thread(target=self.watch, daemon=True).start()
         while True:
-            conexao, _ = servidor.accept()
-            self.ultimo_uso = time.monotonic()
-            with conexao:
+            connection, _ = server.accept()
+            self.last_used = time.monotonic()
+            with connection:
                 try:
-                    self.atender(conexao)
+                    self.handle(connection)
                 except (OSError, ValueError):
-                    pass  # o cliente sumiu no meio; a próxima célula segue normal
-            self.ultimo_uso = time.monotonic()
+                    pass  # the client went away halfway; the next cell runs as usual
+            self.last_used = time.monotonic()
 
 
-def vivo(pid):
+def alive(pid):
     try:
         os.kill(pid, 0)
         return True
@@ -275,33 +275,33 @@ def vivo(pid):
         return True
 
 
-def ler_cortado(arquivo):
-    """Devolve começo e fim da saída; o meio fica só no arquivo."""
-    with open(arquivo, "rb") as f:
-        tamanho = os.fstat(f.fileno()).st_size
-        if tamanho <= LIMITE_SAIDA:
+def read_truncated(file):
+    """Returns the start and the end of the output; the middle stays only in the file."""
+    with open(file, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if size <= MAX_OUTPUT:
             return f.read().decode("utf-8", "replace"), False
-        metade = LIMITE_SAIDA // 2
-        comeco = f.read(metade).decode("utf-8", "replace")
-        f.seek(-metade, os.SEEK_END)
-        fim = f.read().decode("utf-8", "replace")
-    return "%s\n[... %d bytes cortados ...]\n%s" % (comeco, tamanho - 2 * metade, fim), True
+        half = MAX_OUTPUT // 2
+        head = f.read(half).decode("utf-8", "replace")
+        f.seek(-half, os.SEEK_END)
+        end = f.read().decode("utf-8", "replace")
+    return "%s\n[... %d bytes cut ...]\n%s" % (head, size - 2 * half, end), True
 
 
-def enviar(conexao, dado):
-    conexao.sendall((json.dumps(dado, ensure_ascii=False) + "\n").encode())
+def send(connection, data):
+    connection.sendall((json.dumps(data, ensure_ascii=False) + "\n").encode())
 
 
 def main():
-    caminho, pasta, pai, ocioso = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
+    path, folder, parent, idle = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
     sys.argv = [""]
-    sys.path[0] = ""  # importa da pasta do projeto, não da pasta deste script
-    servidor = socket.socket(socket.AF_UNIX)
-    servidor.bind(caminho)
-    servidor.listen(16)
-    with open(caminho[:-5] + ".pid", "w") as f:
+    sys.path[0] = ""  # imports from the project folder, not from the folder of this script
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(path)
+    server.listen(16)
+    with open(path[:-5] + ".pid", "w") as f:
         f.write(str(os.getpid()))
-    Kernel(caminho, pasta, pai, ocioso).servir(servidor)
+    Kernel(path, folder, parent, idle).serve(server)
 
 
 if __name__ == "__main__":

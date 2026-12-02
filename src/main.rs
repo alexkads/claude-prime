@@ -1,11 +1,11 @@
-//! Um pedido JSON na entrada, uma resposta JSON na saída.
+//! One JSON request in, one JSON response out.
 //!
-//! O programa só decide: o mod inicia os subagentes, roda as etapas Python e conta de volta o que
-//! aconteceu. O estado de cada execução fica em `<raiz>/<id>/estado.json`.
+//! This program only decides: the mod starts the subagents, runs the Python steps and reports back
+//! what happened. The state of each run lives in `<root>/<id>/state.json`.
 
-mod biblioteca;
-mod execucao;
-mod texto;
+mod library;
+mod run;
+mod text;
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -16,177 +16,173 @@ use pa_factory::{Level, Machine, load_machine_dir};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use execucao::{Evento, Execucao};
+use run::{Event, Run};
 
-const EXECUCOES_GUARDADAS: usize = 20;
-const UM_DIA: Duration = Duration::from_secs(24 * 60 * 60);
+const RUNS_KEPT: usize = 20;
+const ONE_DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Deserialize)]
-struct Nivel {
-    nome: String,
-    pasta: PathBuf,
+struct FolderLevel {
+    name: String,
+    dir: PathBuf,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-enum Pedido {
-    Listar {
-        niveis: Vec<Nivel>,
+enum Request {
+    List {
+        levels: Vec<FolderLevel>,
     },
-    Conferir {
-        niveis: Vec<Nivel>,
-        nome: String,
+    Check {
+        levels: Vec<FolderLevel>,
+        name: String,
     },
-    Iniciar {
-        niveis: Vec<Nivel>,
-        /// `<fluxo> [parâmetros]`, como o usuário digitou.
-        texto: String,
-        raiz: PathBuf,
-        /// Onde os agentes e as etapas Python trabalham.
-        pasta: PathBuf,
+    Start {
+        levels: Vec<FolderLevel>,
+        /// `<flow> [parameters]`, as the user typed it.
+        text: String,
+        root: PathBuf,
+        /// Where the agents and the Python steps work.
+        cwd: PathBuf,
     },
-    Evento {
-        execucao: PathBuf,
-        evento: Evento,
+    Event {
+        #[serde(rename = "run")]
+        run_dir: PathBuf,
+        event: Event,
     },
 }
 
 fn main() {
-    let resposta = ler_pedido()
-        .and_then(atender)
-        .unwrap_or_else(|erro| json!({ "erro": erro }));
-    let mut saida = std::io::stdout();
-    let escreveu = serde_json::to_writer(&mut saida, &resposta)
+    let response = read_request()
+        .and_then(serve)
+        .unwrap_or_else(|error| json!({ "error": error }));
+    let mut output = std::io::stdout();
+    let wrote = serde_json::to_writer(&mut output, &response)
         .map_err(std::io::Error::from)
-        .and_then(|()| saida.flush());
-    if escreveu.is_err() {
+        .and_then(|()| output.flush());
+    if wrote.is_err() {
         std::process::exit(1);
     }
 }
 
-fn ler_pedido() -> Result<Pedido, String> {
-    let mut entrada = String::new();
+fn read_request() -> Result<Request, String> {
+    let mut input = String::new();
     std::io::stdin()
-        .read_to_string(&mut entrada)
-        .map_err(|e| format!("não deu para ler o pedido: {e}"))?;
-    serde_json::from_str(&entrada).map_err(|e| format!("pedido inválido: {e}"))
+        .read_to_string(&mut input)
+        .map_err(|e| format!("could not read the request: {e}"))?;
+    serde_json::from_str(&input).map_err(|e| format!("invalid request: {e}"))
 }
 
-fn atender(pedido: Pedido) -> Result<Value, String> {
-    match pedido {
-        Pedido::Listar { niveis } => Ok(biblioteca::listar(&como_niveis(niveis))),
-        Pedido::Conferir { niveis, nome } => {
-            let maquina = biblioteca::achar(&como_niveis(niveis), &nome)?;
-            Ok(json!({ "texto": texto::descrever(&maquina) }))
+fn serve(request: Request) -> Result<Value, String> {
+    match request {
+        Request::List { levels } => Ok(library::list(&to_levels(levels))),
+        Request::Check { levels, name } => {
+            let machine = library::find(&to_levels(levels), &name)?;
+            Ok(json!({ "text": text::summary(&machine) }))
         }
-        Pedido::Iniciar {
-            niveis,
-            texto,
-            raiz,
-            pasta,
-        } => iniciar(&como_niveis(niveis), &texto, &raiz, &pasta),
-        Pedido::Evento { execucao, evento } => {
-            let mut estado: Execucao = ler_estado(&execucao)?;
-            let maquina = carregar(&execucao.join("fluxo").join(&estado.fluxo))?;
-            let saida = estado.receber(&maquina, &execucao, evento, agora());
-            gravar_estado(&execucao, &estado)?;
-            Ok(saida)
+        Request::Start {
+            levels,
+            text,
+            root,
+            cwd,
+        } => start(&to_levels(levels), &text, &root, &cwd),
+        Request::Event { run_dir, event } => {
+            let mut state: Run = read_state(&run_dir)?;
+            let machine = load(&run_dir.join("flow").join(&state.flow))?;
+            let output = state.receive(&machine, &run_dir, event, now());
+            write_state(&run_dir, &state)?;
+            Ok(output)
         }
     }
 }
 
-fn iniciar(niveis: &[Level], texto: &str, raiz: &Path, pasta: &Path) -> Result<Value, String> {
-    let texto = texto.trim();
-    let (nome, resto) = texto.split_once(char::is_whitespace).unwrap_or((texto, ""));
-    let maquina = biblioteca::achar(niveis, nome)?;
-    let params = biblioteca::ler_params(&maquina, resto.trim())?;
-    apagar_antigas(raiz);
-    let instante = agora();
-    let execucao = raiz.join(format!("{instante}-{}", std::process::id()));
-    // Uma cópia: editar o fluxo no meio não muda a execução que já começou.
-    let copia = execucao.join("fluxo").join(&maquina.name);
-    copiar(&maquina.dir, &copia).map_err(|e| format!("não deu para copiar o fluxo: {e}"))?;
-    let maquina = carregar(&copia)?;
-    let (estado, mut saida) = Execucao::iniciar(&maquina, &execucao, params, pasta, instante);
-    gravar_estado(&execucao, &estado)?;
-    saida["execucao"] = json!(execucao);
-    Ok(saida)
+fn start(levels: &[Level], text: &str, root: &Path, cwd: &Path) -> Result<Value, String> {
+    let text = text.trim();
+    let (name, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let machine = library::find(levels, name)?;
+    let params = library::read_params(&machine, rest.trim())?;
+    prune_old(root);
+    let started_at = now();
+    let run_dir = root.join(format!("{started_at}-{}", std::process::id()));
+    // A copy: editing the flow halfway does not change a run that already started.
+    let copy = run_dir.join("flow").join(&machine.name);
+    copy_dir(&machine.dir, &copy).map_err(|e| format!("could not copy the flow: {e}"))?;
+    let machine = load(&copy)?;
+    let (state, mut output) = Run::start(&machine, &run_dir, params, cwd, started_at);
+    write_state(&run_dir, &state)?;
+    output["run"] = json!(run_dir);
+    Ok(output)
 }
 
-fn como_niveis(niveis: Vec<Nivel>) -> Vec<Level> {
-    niveis
+fn to_levels(levels: Vec<FolderLevel>) -> Vec<Level> {
+    levels
         .into_iter()
         .map(|n| Level {
-            source: n.nome,
-            dir: n.pasta,
+            source: n.name,
+            dir: n.dir,
         })
         .collect()
 }
 
-fn carregar(pasta: &Path) -> Result<Machine, String> {
-    load_machine_dir(pasta).map_err(|problemas| biblioteca::juntar(&problemas))
+fn load(dir: &Path) -> Result<Machine, String> {
+    load_machine_dir(dir).map_err(|problems| library::join(&problems))
 }
 
-fn agora() -> u64 {
+fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn ler_estado(execucao: &Path) -> Result<Execucao, String> {
-    let caminho = execucao.join("estado.json");
-    let texto = fs::read_to_string(&caminho).map_err(|e| format!("{}: {e}", caminho.display()))?;
-    serde_json::from_str(&texto).map_err(|e| format!("{}: {e}", caminho.display()))
+fn read_state(run_dir: &Path) -> Result<Run, String> {
+    let path = run_dir.join("state.json");
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn gravar_estado(execucao: &Path, estado: &Execucao) -> Result<(), String> {
-    let gravar = || -> std::io::Result<()> {
-        let novo = execucao.join("estado.json.novo");
-        fs::write(&novo, serde_json::to_vec_pretty(estado)?)?;
-        fs::rename(&novo, execucao.join("estado.json"))
+fn write_state(run_dir: &Path, state: &Run) -> Result<(), String> {
+    let write = || -> std::io::Result<()> {
+        let new = run_dir.join("state.json.new");
+        fs::write(&new, serde_json::to_vec_pretty(state)?)?;
+        fs::rename(&new, run_dir.join("state.json"))
     };
-    gravar().map_err(|e| {
-        format!(
-            "não deu para gravar o estado em {}: {e}",
-            execucao.display()
-        )
-    })
+    write().map_err(|e| format!("could not write the state in {}: {e}", run_dir.display()))
 }
 
-fn copiar(de: &Path, para: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(para)?;
-    for entrada in fs::read_dir(de)? {
-        let entrada = entrada?;
-        let destino = para.join(entrada.file_name());
-        if entrada.path().is_dir() {
-            if entrada.file_name() != "__pycache__" {
-                copiar(&entrada.path(), &destino)?;
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            if entry.file_name() != "__pycache__" {
+                copy_dir(&entry.path(), &target)?;
             }
         } else {
-            fs::copy(entrada.path(), destino)?;
+            fs::copy(entry.path(), target)?;
         }
     }
     Ok(())
 }
 
-/// Guarda as últimas execuções. As de menos de um dia ficam: podem ser de outra sessão aberta.
-fn apagar_antigas(raiz: &Path) {
-    let Ok(lidas) = fs::read_dir(raiz) else {
+/// Keeps the latest runs. Those under a day old stay: they may belong to another open session.
+fn prune_old(root: &Path) {
+    let Ok(listing) = fs::read_dir(root) else {
         return;
     };
-    let mut pastas: Vec<PathBuf> = lidas
+    let mut dirs: Vec<PathBuf> = listing
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.join("estado.json").is_file())
+        .filter(|p| p.join("state.json").is_file())
         .collect();
-    pastas.sort();
-    let sobram = pastas.len().saturating_sub(EXECUCOES_GUARDADAS);
-    for pasta in pastas.into_iter().take(sobram) {
-        let velha = fs::metadata(pasta.join("estado.json"))
+    dirs.sort();
+    let excess = dirs.len().saturating_sub(RUNS_KEPT);
+    for dir in dirs.into_iter().take(excess) {
+        let old = fs::metadata(dir.join("state.json"))
             .and_then(|m| m.modified())
-            .is_ok_and(|m| m.elapsed().is_ok_and(|t| t > UM_DIA));
-        if velha {
-            let _ = fs::remove_dir_all(&pasta);
+            .is_ok_and(|m| m.elapsed().is_ok_and(|t| t > ONE_DAY));
+        if old {
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }
