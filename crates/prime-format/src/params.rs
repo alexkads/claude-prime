@@ -1,7 +1,8 @@
 use serde_json::{Map, Value};
 
-use crate::load::MACHINE_FILE;
-use crate::machine::{Diagnostic, Machine};
+use crate::machine::Machine;
+use crate::say;
+use crate::suggest::{did_you_mean, listed};
 use crate::types::{check_value, describe};
 
 /// The parameters of a run: the given ones checked against their types, the others from their defaults.
@@ -11,58 +12,41 @@ use crate::types::{check_value, describe};
 pub fn bind_params(
     machine: &Machine,
     given: &Map<String, Value>,
-) -> Result<Map<String, Value>, Vec<Diagnostic>> {
+) -> Result<Map<String, Value>, Vec<String>> {
     let mut problems = Vec::new();
     for name in given.keys() {
         if machine.param(name).is_none() {
-            let declared: Vec<&str> = machine
-                .params
-                .iter()
-                .map(|param| param.name.as_str())
-                .collect();
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                "params",
-                format!(
-                    "unknown param {name:?} (declared: {})",
-                    if declared.is_empty() {
-                        "none".to_string()
-                    } else {
-                        declared.join(", ")
-                    }
-                ),
+            let names = || machine.params.iter().map(|param| param.name.as_str());
+            let (hint, known) = (did_you_mean(name, names()), listed(names()));
+            problems.push(say!(
+                "{name}: not a parameter of this flow{hint}; it has: {known}",
+                "{name}: não é um parâmetro deste fluxo{hint}; ele tem: {known}",
+                "{name}: no es un parámetro de este flujo{hint}; tiene: {known}"
             ));
         }
     }
     let mut bound = Map::new();
     for param in &machine.params {
-        let value = match (given.get(&param.name), &param.default) {
+        let name = &param.name;
+        let value = match (given.get(name), &param.default) {
             (Some(value), _) => {
-                if let Err(error) = check_value(
-                    &param.ty,
-                    value,
-                    &machine.records,
-                    &format!("params.{}", param.name),
-                ) {
-                    problems.push(Diagnostic::new(MACHINE_FILE, "", error));
+                if let Err(error) = check_value(&param.ty, value, &machine.records, name) {
+                    problems.push(error.to_string());
                 }
                 value.clone()
             }
             (None, Some(default)) => default.clone(),
             (None, None) => {
-                problems.push(Diagnostic::new(
-                    MACHINE_FILE,
-                    format!("params.{}", param.name),
-                    format!(
-                        "required: pass it when the flow starts ({}={})",
-                        param.name,
-                        describe(&param.ty)
-                    ),
+                let kind = describe(&param.ty);
+                problems.push(say!(
+                    "{name}: required; write {name}=<{kind}>",
+                    "{name}: obrigatório; escreva {name}=<{kind}>",
+                    "{name}: obligatorio; escribe {name}=<{kind}>"
                 ));
                 continue;
             }
         };
-        bound.insert(param.name.clone(), value);
+        bound.insert(name.clone(), value);
     }
     if problems.is_empty() {
         Ok(bound)

@@ -120,7 +120,7 @@ pub enum Work {
 }
 
 /// A spawned child agent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Agent {
     /// The prompt file, relative to the machine dir.
     pub prompt_file: String,
@@ -132,7 +132,7 @@ pub struct Agent {
 }
 
 /// A plain Python function in the machine dir.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PythonCall {
     /// The `.py` file, relative to the machine dir.
     pub file: String,
@@ -167,7 +167,7 @@ pub struct Output {
 pub struct Route {
     pub port: String,
     pub field: Option<String>,
-    /// (value, target) in the routed type's value order.
+    /// (value, target), in the order of the file.
     pub arms: Vec<(String, String)>,
 }
 
@@ -190,15 +190,18 @@ pub struct Rubric {
 pub struct RubricRule {
     pub id: String,
     pub check: String,
+    /// Where `check` is in the rubric file.
+    pub line: usize,
     /// The severity a finding under this rule carries unless argued otherwise.
     pub default: String,
 }
 
-/// One problem found while loading, validating, or compiling.
+/// One problem of a flow folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     /// The file, relative to the machine dir (`machine.toml`, `prompts/x.md`).
     pub file: String,
+    pub line: Option<usize>,
     /// The key path inside it, or empty.
     pub at: String,
     pub message: String,
@@ -208,6 +211,7 @@ impl Diagnostic {
     pub(crate) fn new(file: &str, at: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             file: file.to_string(),
+            line: None,
             at: at.into(),
             message: message.into(),
         }
@@ -215,11 +219,15 @@ impl Diagnostic {
 }
 
 impl fmt::Display for Diagnostic {
+    /// `machine.toml:12: states.judge.next: ...`
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.at.is_empty() {
-            write!(f, "{}: {}", self.file, self.message)
-        } else {
-            write!(f, "{}: {}: {}", self.file, self.at, self.message)
+        f.write_str(&self.file)?;
+        if let Some(line) = self.line {
+            write!(f, ":{line}")?;
         }
+        if !self.at.is_empty() {
+            write!(f, ": {}", self.at)?;
+        }
+        write!(f, ": {}", self.message)
     }
 }

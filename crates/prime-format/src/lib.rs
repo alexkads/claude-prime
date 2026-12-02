@@ -5,20 +5,25 @@
 //! runs, binds the parameters of a run ([`bind_params`]), checks what each step delivers ([`Contract`])
 //! and finds the flows of a list of folders ([`scan_library`]).
 //!
-//! It reads files and nothing else.
+//! It reads files and nothing else. Its texts are in the language of [`language::current`].
 
+mod document;
 mod duration;
 mod emit;
 mod graph;
+pub mod language;
 mod library;
 mod limits;
 mod load;
 mod machine;
 mod params;
+mod paths;
+mod suggest;
 pub mod types;
 
 pub use emit::Contract;
 pub use library::{Level, Library, LibraryMachine, scan_library};
+pub use limits::MAX_PYTHON_MS;
 pub use load::{MACHINE_FILE, load_machine_dir};
 pub use machine::{
     Agent, Diagnostic, FailurePolicy, Foreach, Input, Machine, Output, Param, PythonCall, Route,

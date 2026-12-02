@@ -2,6 +2,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::types::{describe_record, describe_slot};
 use crate::{bind_params, load_machine_dir};
 
 const MACHINE: &str = r#"format = 1
@@ -40,12 +41,14 @@ next = ["review-a", "review-b"]
 agent = { role = "judge", prompt = "prompts/review.md", rubric = "rubrics/quality.toml", name = "judge-a" }
 inputs = { plan = "design.plan" }
 outputs = { verdict = "verdict" }
+max_entries = 3
 next = "triage"
 
 [states.review-b]
 agent = { role = "judge", prompt = "prompts/review.md", name = "judge-b" }
 inputs = { plan = "design.plan" }
 outputs = { verdict = "verdict" }
+max_entries = 3
 next = "triage"
 
 [states.triage]
@@ -54,6 +57,7 @@ run = "nodes/triage.py:decide"
 join = ["review-a", "review-b"]
 inputs = { a = "review-a.verdict", b = "review-b.verdict" }
 outputs = { action = "enum(ship, rework)", rework = "list[finding]" }
+max_entries = 3
 route = { on = "action", ship = "ship", rework = "design" }
 
 [states.ship]
@@ -92,15 +96,20 @@ fn write_dir(root: &Path, machine: &str, files: &[(&str, &str)]) {
     }
 }
 
-/// Load the base machine with `edits` applied to machine.toml and
-/// `extra` files written over the base ones; return the diagnostics.
-fn problems(edits: &[(&str, &str)], extra: &[(&str, &str)]) -> Vec<String> {
-    let dir = tempfile::tempdir().unwrap();
+fn edited(edits: Edits) -> String {
     let mut machine = MACHINE.to_string();
     for (old, new) in edits {
         assert!(machine.contains(old), "the base machine has no {old:?}");
         machine = machine.replacen(old, new, 1);
     }
+    machine
+}
+
+/// Load the base machine with `edits` applied to machine.toml and
+/// `extra` files written over the base ones; return the diagnostics.
+fn problems(edits: &[(&str, &str)], extra: &[(&str, &str)]) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let machine = edited(edits);
     write_dir(dir.path(), &machine, FILES);
     write_dir(dir.path(), &machine, extra);
     match load_machine_dir(dir.path()) {
@@ -125,12 +134,12 @@ fn every_load_error_names_its_place() {
         (
             &[("format = 1", "format = 2")],
             &[],
-            "machine.toml: format: format 2 is newer than this version reads",
+            "machine.toml:1: format: this flow uses format 2, and this version of the mod reads up to 1; update the mod",
         ),
         (
             &[("format = 1\n", "")],
             &[],
-            "machine.toml: format: missing",
+            "machine.toml: format: missing; the first line of the file is format = 1",
         ),
         (
             &[(
@@ -138,7 +147,7 @@ fn every_load_error_names_its_place() {
                 "nxt = \"triage\"\n\n[states.review-b]",
             )],
             &[],
-            "unknown field `nxt`",
+            "machine.toml:38: states.review-a.nxt: unknown field (did you mean \"next\"?)",
         ),
         (
             &[(
@@ -146,7 +155,7 @@ fn every_load_error_names_its_place() {
                 "outputs = { from = \"text\" }",
             )],
             &[],
-            "outputs.from: output names are lowercase identifiers (a-z, 0-9, _) and not Python keywords",
+            "machine.toml:59: states.ship.outputs.from: \"from\" is a word of Python; use another name",
         ),
         (
             &[(
@@ -154,7 +163,7 @@ fn every_load_error_names_its_place() {
                 "outputs = { url = \"Text\" }",
             )],
             &[],
-            "states.ship.outputs.url: \"Text\" is not a type",
+            "machine.toml:59: states.ship.outputs.url: \"Text\" is not a type (did you mean \"text\"?); use text, int, float, bool, file, json, enum(a, b), list[T] or a record of [types]",
         ),
         (
             &[(
@@ -162,7 +171,7 @@ fn every_load_error_names_its_place() {
                 "outputs = { url = \"receipt\" }",
             )],
             &[],
-            "states.ship.outputs.url: unknown type \"receipt\"",
+            "machine.toml:59: states.ship.outputs.url: there is no type \"receipt\"; a record is declared in [types.receipt]",
         ),
         (
             &[(
@@ -170,42 +179,42 @@ fn every_load_error_names_its_place() {
                 "role = \"jduge\", prompt = \"prompts/review.md\", name = \"judge-b\"",
             )],
             &[],
-            "states.review-b.agent.role: unknown role \"jduge\" (declared: judge)",
+            "machine.toml:41: states.review-b.agent.role: there is no role \"jduge\" (did you mean \"judge\"?); [roles] has: judge",
         ),
         (
             &[("prompts/ship.md", "prompts/missing.md")],
             &[],
-            "states.ship.agent.prompt: cannot read prompts/missing.md",
+            "machine.toml:57: states.ship.agent.prompt: cannot read prompts/missing.md: ",
         ),
         (
             &[("prompts/ship.md", "../ship.md")],
             &[],
-            "\"../ship.md\" must be a relative path inside the machine directory",
+            "machine.toml:57: states.ship.agent.prompt: \"../ship.md\" must be a file inside the folder of the flow, with a relative path",
         ),
         (
             &[("triage.py:decide", "triage.py:choose")],
             &[],
-            "nodes/triage.py: no top-level def choose(...)",
+            "machine.toml:49: states.triage.run: there is no function \"choose\" in nodes/triage.py; it has: decide",
         ),
         (
             &[("a = \"review-a.verdict\"", "a = \"review-a.verdikt\"")],
             &[],
-            "states.triage.inputs.a: review-a has no output \"verdikt\" (it has: verdict)",
+            "machine.toml:51: states.triage.inputs.a: review-a has no output \"verdikt\" (did you mean \"verdict\"?); it has: verdict",
         ),
         (
             &[("a = \"review-a.verdict\"", "a = \"review-c.verdict\"")],
             &[],
-            "states.triage.inputs.a: \"review-c.verdict\" names no state",
+            "machine.toml:51: states.triage.inputs.a: there is no step \"review-c\" (did you mean \"review-a\"?); the flow has: design, review-a, review-b, triage, ship",
         ),
         (
             &[("rework = \"triage.rework?\"", "rework = \"triage.rework\"")],
             &[],
-            "states.design.inputs.rework: an entry state's inputs must be optional",
+            "machine.toml:28: states.design.inputs.rework: this step starts the flow, and nothing has been delivered yet; add ? at the end",
         ),
         (
             &[(", rework = \"design\" }", " }")],
             &[],
-            "states.triage.route: no route for rework",
+            "machine.toml:54: states.triage.route: every value needs a step, and these have none: rework",
         ),
         (
             &[(
@@ -213,12 +222,12 @@ fn every_load_error_names_its_place() {
                 ", rework = \"design\", hold = \"ship\" }",
             )],
             &[],
-            "states.triage.route.hold: \"hold\" is not a value of action",
+            "machine.toml:54: states.triage.route.hold: \"hold\" is not a value of action; it has: ship, rework",
         ),
         (
             &[("route = { on = \"action\"", "route = { on = \"rework\"")],
             &[],
-            "a route switches on an enum or bool, not a list of finding objects",
+            "machine.toml:54: states.triage.route.on: a route switches on an enum or a bool, not on this (a list of finding objects); compute the choice in a Python step",
         ),
         (
             &[(
@@ -226,7 +235,7 @@ fn every_load_error_names_its_place() {
                 "next = \"ship\"\n\n[states.triage]",
             )],
             &[],
-            "states.triage.join: review-b must name triage in its next",
+            "machine.toml:50: states.triage.join: review-b must have triage in its next",
         ),
         (
             &[(
@@ -234,7 +243,7 @@ fn every_load_error_names_its_place() {
                 "join = [\"review-a\"]",
             )],
             &[],
-            "states.review-b.next: triage joins review-a; add review-b to its join list",
+            "machine.toml:45: states.review-b.next: triage waits for review-a; put review-b in its join too, or go to another step",
         ),
         (
             &[(
@@ -242,27 +251,27 @@ fn every_load_error_names_its_place() {
                 "next = [\"review-a\"]",
             )],
             &[],
-            "states.review-b: unreachable",
+            "machine.toml:40: states.review-b: nothing leads to this step; name it in the next or in the route of another one",
         ),
         (
             &[],
             &[("prompts/ship.md", "Ship {{plann}}.\n")],
-            "prompts/ship.md: states.ship: {{plann}} is neither a param nor an input of this state",
+            "prompts/ship.md:1: states.ship: {{plann}} is not a parameter nor an input of this step (did you mean \"plan\"?); it has: plan, task, max_loc",
         ),
         (
             &[],
             &[("prompts/ship.md", "Ship {plan}.\n")],
-            "prompts/ship.md: states.ship: {plan} has single braces; write {{plan}}",
+            "prompts/ship.md:1: states.ship: {plan} has single braces; write {{plan}} to put the value there",
         ),
         (
             &[("entry = true\n", "")],
             &[],
-            "machine.toml: states: no entry state",
+            "machine.toml:25: states: no step starts the flow; put entry = true in the first one",
         ),
         (
             &[("budget = \"2h\"", "budget = \"2 hours\"")],
             &[],
-            "machine.toml: run.budget: \"2 hours\" is not a duration",
+            "machine.toml:11: run.budget: \"2 hours\" is not a duration; write it as 90s, 30m, 6h, 1d or 1h30m",
         ),
         (
             &[],
@@ -270,7 +279,7 @@ fn every_load_error_names_its_place() {
                 "rubrics/quality.toml",
                 "[[rule]]\nid = \"a\"\ncheck = \"b\"\ndefault = \"high\"\n",
             )],
-            "rubrics/quality.toml: rule[0].default: \"high\" is not a severity",
+            "rubrics/quality.toml:4: rule[0].default: \"high\" is not a severity; use one of blocker, major, minor, nit",
         ),
         (
             &[],
@@ -278,7 +287,7 @@ fn every_load_error_names_its_place() {
                 "rubrics/quality.toml",
                 "[[rule]]\nid = \"a\"\ncheck = \"Does {{nope}} hold?\"\ndefault = \"blocker\"\n",
             )],
-            "rubrics/quality.toml: states.review-a: {{nope}} is neither a param nor an input of this state",
+            "rubrics/quality.toml:3: states.review-a: {{nope}} is not a parameter nor an input of this step; it has: plan, task, max_loc",
         ),
         (
             &[(
@@ -286,20 +295,12 @@ fn every_load_error_names_its_place() {
                 "rework = \"list[finding]\", report = \"file\" }",
             )],
             &[],
-            "states.triage.outputs.report: a python state cannot return a file output",
+            "machine.toml:52: states.triage.outputs.report: a Python step cannot have a file output; only what a subagent delivers is copied",
         ),
         (
             &[("name = \"judge-b\"", "name = \"judge-a\"")],
             &[],
-            "states.review-b.agent.name: \"judge-a\" already labels state \"review-a\"",
-        ),
-        (
-            &[(
-                "outputs = { url = \"text\" }",
-                "outputs = { url = \"text?\" }",
-            )],
-            &[],
-            "optional outputs are not supported yet",
+            "machine.toml:41: states.review-b.agent.name: \"judge-a\" is already the name in the step \"review-a\"",
         ),
         (
             &[(
@@ -307,12 +308,12 @@ fn every_load_error_names_its_place() {
                 "outputs = { url = \"list[file]\" }",
             )],
             &[],
-            "machine.toml: states.ship.outputs.url: file ports inside a list or a record are not supported yet (url[])",
+            "machine.toml:59: states.ship.outputs.url: a file inside a list or a record (url[]) is not copied on delivery; make each file an output of its own",
         ),
         (
             &[("at = \"text\"", "at = \"file\"")],
             &[],
-            "machine.toml: states.review-a.outputs.verdict: file ports inside a list or a record are not supported yet (verdict.findings[].at)",
+            "machine.toml:36: states.review-a.outputs.verdict: a file inside a list or a record (verdict.findings[].at) is not copied on delivery; make each file an output of its own",
         ),
         (
             &[(
@@ -320,12 +321,12 @@ fn every_load_error_names_its_place() {
                 "max_entries = 3\nbudget = \"3h\"\nnext",
             )],
             &[],
-            "states.design.budget: exceeds the run budget",
+            "machine.toml:31: states.design.budget: more than the budget of the whole flow; raise run.budget or lower this one",
         ),
         (
             &[("default = 400", "default = \"400\"")],
             &[],
-            "params.max_loc.default: expected an integer, got string \"400\"",
+            "machine.toml:8: params.max_loc.default: expected a whole number, got the text \"400\"",
         ),
         (
             &[(
@@ -333,21 +334,216 @@ fn every_load_error_names_its_place() {
                 "outputs = { url = \"text\" }\nroute = { on = \"url\" }\nnext = \"design\"",
             )],
             &[],
-            "a route needs at least one",
+            "machine.toml:60: states.ship.route: a route needs a <value> = \"<step>\" for each value",
         ),
         (
             &[("at = \"text\"", "at = \"text\"\nnested = \"finding?\"")],
             &[],
-            "types.finding: a record cannot contain itself",
+            "machine.toml:17: types.finding: a record cannot contain itself, directly or through another one",
+        ),
+        (
+            &[("format = 1\n", "format = 1\nname = [\n")],
+            &[],
+            "machine.toml:3: not valid TOML: ",
+        ),
+        (
+            &[("max_entries = 3\nroute", "route")],
+            &[],
+            "machine.toml:47: states.triage: this step can run again in a loop; say how many times at most, as max_entries = 3",
+        ),
+        (
+            &[(
+                "inputs = { plan = \"design.plan\" }\noutputs = { url = \"text\" }",
+                "inputs = { plan = \"late.text\" }\noutputs = { url = \"text\" }\nnext = \"late\"\n\n[states.late]\nagent = { prompt = \"prompts/late.md\" }\noutputs = { text = \"text\" }",
+            )],
+            &[("prompts/late.md", "x")],
+            "machine.toml:58: states.ship.inputs.plan: the flow can get to ship without running late; add ? at the end, or make every path go through late",
+        ),
+        (
+            &[("model = \"opus\"", "model = \"gpt-5\"")],
+            &[],
+            "machine.toml:15: roles.judge.model: \"gpt-5\" is not a model that runs here; use haiku, sonnet, opus, fable or a claude-* id",
+        ),
+        (
+            &[("max_parallel = 3", "max_paralel = 3")],
+            &[],
+            "machine.toml:12: run.max_paralel: unknown field (did you mean \"max_parallel\"?)",
+        ),
+        (
+            &[(
+                "run = \"nodes/triage.py:decide\"",
+                "run = \"nodes/triage.py:decide\"\nbudget = \"20m\"",
+            )],
+            &[],
+            "machine.toml:50: states.triage.budget: a Python step takes at most 9 minutes",
+        ),
+        (
+            &[(
+                "outputs = { plan = \"text\" }",
+                "outputs = { plan = \"text?\" }",
+            )],
+            &[],
+            "machine.toml:35: states.review-a.inputs.plan: design.plan is optional, so this input is too; add ? at the end",
+        ),
+        (
+            &[(
+                "action = \"enum(ship, rework)\"",
+                "action = \"enum(ship, rework)?\"",
+            )],
+            &[],
+            "machine.toml:54: states.triage.route.on: a route cannot switch on an optional value",
         ),
     ];
     for (edits, extra, expected) in cases {
         let found = problems(edits, extra);
         assert!(
-            found.iter().any(|problem| problem.contains(expected)),
+            found.iter().any(|problem| problem.starts_with(expected)),
             "expected {expected:?} in {found:#?}"
         );
     }
+}
+
+#[test]
+fn every_problem_comes_at_once_in_the_order_of_the_file() {
+    let found = problems(
+        &[
+            ("name = \"review-loop\"", "name = \"Review Loop\""),
+            ("max_parallel", "max_paralel"),
+            (
+                "plan = \"design.plan\" }\noutputs = { url",
+                "plan = \"desing.plan\" }\noutputs = { url",
+            ),
+        ],
+        &[("prompts/ship.md", "First line.\n\nShip {{plann}}.\n")],
+    );
+    assert_eq!(
+        found,
+        [
+            "machine.toml:2: name: \"Review Loop\" is not a name for a flow; use lowercase letters, digits and -, up to 64 characters",
+            "machine.toml:12: run.max_paralel: unknown field (did you mean \"max_parallel\"?)",
+            "machine.toml:58: states.ship.inputs.plan: there is no step \"desing\" (did you mean \"design\"?); the flow has: design, review-a, review-b, triage, ship",
+            "prompts/ship.md:3: states.ship: {{plann}} is not a parameter nor an input of this step (did you mean \"plan\"?); it has: plan, task, max_loc",
+        ]
+    );
+}
+
+#[test]
+fn an_output_may_be_optional_and_have_a_description() {
+    let edits: Edits = &[
+        (
+            "outputs = { plan = \"text\" }",
+            "outputs = { plan = \"text\", risk = { type = \"text?\", description = \"What may break.\" } }",
+        ),
+        (
+            "inputs = { plan = \"design.plan\" }\noutputs = { url",
+            "inputs = { plan = \"design.plan\", risk = \"design.risk?\" }\noutputs = { url",
+        ),
+        (
+            "at = \"text\"",
+            "at = { type = \"text\", description = \"File and line.\" }",
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    write_dir(dir.path(), &edited(edits), FILES);
+    let machine = load_machine_dir(dir.path()).unwrap();
+    let risk = &machine.state("design").unwrap().outputs[1].slot;
+    assert!(risk.optional);
+    assert_eq!(
+        describe_slot("risk", risk),
+        "`risk`: text. What may break. (optional: leave it out when there is none)"
+    );
+    assert!(
+        describe_record("finding", &machine.records).ends_with("  - `at`: text. File and line.\n")
+    );
+}
+
+/// Loads a flow made of these states, each with a prompt in `p.md`.
+fn flow(states: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let head = "format = 1\nname = \"f\"\nversion = 1\ndescription = \"d\"\n";
+    let files = [
+        ("p.md", "Do it."),
+        ("n.py", "def f(inputs):\n    return {}\n"),
+    ];
+    write_dir(dir.path(), &format!("{head}{states}"), &files);
+    match load_machine_dir(dir.path()) {
+        Ok(_) => Vec::new(),
+        Err(found) => found.iter().map(ToString::to_string).collect(),
+    }
+}
+
+const CHOOSE: &str = r#"
+[states.choose]
+entry = true
+kind = "python"
+run = "n.py:f"
+outputs = { big = "bool" }
+route = { on = "big", true = "deep", false = "quick" }
+
+[states.deep]
+agent = { prompt = "p.md" }
+outputs = { text = "text" }
+next = "end"
+
+[states.quick]
+agent = { prompt = "p.md" }
+outputs = { text = "text" }
+next = "end"
+
+[states.end]
+agent = { prompt = "p.md" }
+"#;
+
+#[test]
+fn a_flow_that_could_not_get_to_the_end_is_refused() {
+    let joined = flow(&format!("{CHOOSE}join = [\"deep\", \"quick\"]\n"));
+    assert_eq!(joined.len(), 1, "{joined:#?}");
+    assert!(
+        joined[0].starts_with(
+            "machine.toml:25: states.end.join: deep and quick never run in the same pass"
+        ),
+        "{joined:#?}"
+    );
+    assert_eq!(
+        flow(&format!(
+            "{CHOOSE}inputs = {{ a = \"deep.text\", b = \"quick.text?\" }}\n"
+        )),
+        [
+            "machine.toml:25: states.end.inputs.a: the flow can get to end without running deep; add ? at the end, or make every path go through deep"
+        ]
+    );
+    assert_eq!(
+        flow(&format!(
+            "{CHOOSE}inputs = {{ a = \"deep.text?\", b = \"quick.text?\" }}\n"
+        )),
+        [""; 0]
+    );
+}
+
+#[test]
+fn what_a_foreach_step_delivers_can_feed_another_one() {
+    let found = flow(
+        r#"
+[states.list]
+entry = true
+agent = { prompt = "p.md" }
+outputs = { items = "list[text]" }
+next = "each"
+
+[states.each]
+agent = { prompt = "p.md" }
+inputs = { item = "list.items" }
+outputs = { score = "int", note = "text" }
+foreach = { over = "item", max = 5 }
+next = "again"
+
+[states.again]
+agent = { prompt = "p.md" }
+inputs = { score = "each.score" }
+foreach = { over = "score", max = 5 }
+"#,
+    );
+    assert_eq!(found, [""; 0]);
 }
 
 #[test]
@@ -355,30 +551,20 @@ fn the_parameters_are_checked() {
     let dir = tempfile::tempdir().unwrap();
     write_dir(dir.path(), MACHINE, FILES);
     let machine = load_machine_dir(dir.path()).unwrap();
-    let render = |params: Value| -> Vec<String> {
-        let Value::Object(params) = params else {
-            unreachable!()
-        };
-        bind_params(&machine, &params)
-            .unwrap_err()
-            .iter()
-            .map(ToString::to_string)
-            .collect()
-    };
-    let given = json!({ "task": "t" });
+    let bind = |params: Value| bind_params(&machine, params.as_object().unwrap());
     assert_eq!(
-        json!(bind_params(&machine, given.as_object().unwrap()).unwrap()),
-        json!({ "task": "t", "max_loc": 400 })
+        bind(json!({ "task": "t" })).map(Value::Object),
+        Ok(json!({ "task": "t", "max_loc": 400 }))
     );
     assert_eq!(
-        render(json!({})),
-        ["machine.toml: params.task: required: pass it when the flow starts (task=text)"]
+        bind(json!({})).unwrap_err(),
+        ["task: required; write task=<text>"]
     );
     assert_eq!(
-        render(json!({"task": "t", "max_loc": "lots", "tsak": "t"})),
+        bind(json!({ "task": "t", "max_loc": "lots", "tsak": "t" })).unwrap_err(),
         [
-            "machine.toml: params: unknown param \"tsak\" (declared: task, max_loc)",
-            "machine.toml: params.max_loc: expected an integer, got string \"lots\"",
+            "tsak: not a parameter of this flow (did you mean \"task\"?); it has: task, max_loc",
+            "max_loc: expected a whole number, got the text \"lots\"",
         ]
     );
 }
@@ -402,7 +588,7 @@ fn a_symlink_pointing_outside_the_dir_is_refused() {
             assert!(
                 lines
                     .iter()
-                    .any(|line| line.contains("escapes the machine directory")),
+                    .any(|line| line.contains("must be a file inside the folder of the flow")),
                 "the symlink must name its escape: {lines:?}"
             );
             for line in &lines {

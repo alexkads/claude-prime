@@ -70,7 +70,7 @@ def find(inputs):
     found = sorted(str(p) for p in Path(inputs["folder"]).glob("*.md"))
     if not found:
         raise ValueError("no .md file in the folder")
-    return {"files": found[:5]}
+    return {"files": found}
 ```
 
 `prompts/summarize.md`:
@@ -98,7 +98,7 @@ Check it first, approve it, then run it:
 What happens:
 
 1. `find` runs in Python and returns the list of files.
-2. `summarize` runs once for each item of the list, with the subagents in parallel.
+2. `summarize` runs once for each item of the list, with the subagents in parallel. `max = 5` is the most it runs: with more files, the result says how many were left out.
 3. `join` starts when all of them have finished and receives every summary.
 4. The result of the last step arrives in the conversation.
 
@@ -129,27 +129,42 @@ line = "int"
 problem = "text"
 ```
 
-Every output is required. A subagent delivers its outputs through the `deliver` tool. If a type is wrong, the delivery is refused with the reason, and the subagent fixes it right away.
+A subagent delivers its outputs through the `deliver` tool. If a type is wrong, the delivery is refused with the reason, and the subagent fixes it right away.
+
+An output or a field of a record is required, unless its type ends with `?`. To tell the subagent what to put there, write the type with a description:
+
+```toml
+outputs = { text = "text", risk = { type = "text?", description = "What may break, if anything." } }
+```
+
+The subagent may leave `risk` out. A Python function may too, or return `None` in it. The step that reads it writes `risk = "write.risk?"`, and gets `(no value)` in the prompt, or `None` in Python. An optional output cannot choose a `route`.
 
 ## What a step can have
 
 | Field | What it is for |
 | --- | --- |
 | `entry = true` | It is the first step |
-| `agent` | Subagent step: `prompt` and, if you want, `model` and `rubric` |
+| `agent` | Subagent step: `prompt` and, if you want, `model`, `rubric`, `role` and `name`, which is what the list of subagents shows |
 | `kind = "python"` and `run` | Python step: `file.py:function`. The function receives a `dict` and returns another |
-| `inputs` | Where each input comes from: `step.output`. With `?` at the end, the input may not exist yet |
-| `outputs` | The outputs and their types |
+| `inputs` | Where each input comes from: `step.output`. With `?` at the end, the input may have no value |
+| `outputs` | The outputs, their types and, if you want, a description of each one |
 | `next` | The next step, or a list of steps that start together |
-| `join` | Waits for every step in the list before starting |
+| `join` | Waits for every step in the list before starting. They must all run in the same pass |
 | `route` | Chooses the next step by the value of an `enum` output |
-| `foreach` | Runs once per item of a list, up to `max` items |
+| `foreach` | Runs once per item of a list, up to `max` items. The next step gets every output together: texts in one text, the rest in a list |
 | `retries` | How many times to try again after a failure |
 | `budget` | Maximum time for the step, such as `"10m"` |
-| `max_entries` | How many times the step can repeat in a loop |
+| `max_entries` | How many times the step can run. Required in every step of a loop |
 | `failure_policy` | What to do when the step fails for good |
 
 `model` accepts `haiku`, `sonnet`, `opus`, `fable` or a `claude-*` id. Without it, the default subagent model applies.
+
+When several steps use the same model, give it a name in `[roles]` and use `role = "judge"` in each `agent`:
+
+```toml
+[roles]
+judge = { model = "opus" }
+```
 
 `failure_policy` accepts:
 
@@ -216,7 +231,7 @@ The limits of the whole flow live in `[run]`:
 | `budget` | Total time | no limit |
 | `failure_policy` | Policy of the steps that do not state their own | `escalate` |
 
-A Python step has 60 seconds by default and 9 minutes at most. When a limit of the flow runs out, the flow pauses, and `/flow resume` gives it another quota.
+A flow has 100 steps at most. A Python step has 60 seconds by default and 9 minutes at most. When a limit of the flow runs out, the flow pauses, and `/flow resume` gives it another quota.
 
 ## When the session closes
 
@@ -224,11 +239,28 @@ The flow pauses, and nothing runs by itself when you open the session again. `/f
 
 `/flow stop` and the Stop button are final: a stopped flow does not continue.
 
+## When the flow has a mistake
+
+`/flow check` and `/flow run` read the whole folder before anything runs. They show every problem at once, each with its file, its line and, when there is one, the name you probably meant:
+
+```text
+machine.toml:12: run.max_paralel: unknown field (did you mean "max_parallel"?)
+machine.toml:58: states.ship.inputs.plan: there is no step "desing" (did you mean "design"?); the flow has: design, review, ship
+prompts/ship.md:3: states.ship: {{plann}} is not a parameter nor an input of this step (did you mean "plan"?); it has: plan, task
+```
+
+Once `machine.toml` has no such problem, they follow the paths of the flow and refuse one that could not end well:
+
+- a step that nothing leads to;
+- a step in a loop without `max_entries`;
+- a `join` of steps that never run in the same pass, such as two choices of one `route`;
+- an input without `?` that comes from a step some path skips.
+
 ## What does not work here
 
 The format began as the one of `pa-factory`, from [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent), and has its own path since then. A flow written for Prime Agent may need changes: there is no `resident`, no `thinking`, no `MACHINE.md` and no model other than Claude.
 
-`/flow check` refuses the flow and says what the problem is.
+`/flow check` says what to change.
 
 ## Before running someone else's flow
 

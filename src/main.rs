@@ -4,7 +4,6 @@
 //! what happened. The state of each run lives in `<root>/<id>/state.json`.
 
 mod approval;
-mod language;
 mod library;
 mod run;
 mod text;
@@ -14,11 +13,10 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use prime_format::{Level, Machine, load_machine_dir};
+use prime_format::{Level, Machine, language, load_machine_dir, say};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use language::say;
 use run::{Event, Run};
 
 /// The name `flow.py` gives to the level of the project.

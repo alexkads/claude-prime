@@ -3,11 +3,9 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use prime_format::types::{Type, describe, describe_record};
-use prime_format::{Agent, Contract, Machine, State, Work};
+use prime_format::types::{Type, describe, describe_record, describe_slot};
+use prime_format::{Agent, Contract, Machine, State, Work, say};
 use serde_json::{Map, Value, json};
-
-use crate::language::say;
 
 const NO_VALUE: &str = "(no value)";
 
@@ -60,7 +58,7 @@ pub fn prompt(
     }
     text.push_str("\n\nBefore you finish, call the `mcp__prime__deliver` tool with `values`, an object with these keys:\n");
     for output in &state.outputs {
-        let _ = write!(text, "\n- `{}`: {}", output.name, describe(&output.slot.ty));
+        let _ = write!(text, "\n- {}", describe_slot(&output.name, &output.slot));
     }
     let contract = Contract::for_outputs(machine, &state.outputs);
     for name in contract.records.0.keys() {
@@ -74,7 +72,11 @@ pub fn prompt(
     if state.outputs.iter().any(|s| s.slot.ty == Type::File) {
         text.push_str(" A file output takes the path, and the file is copied on delivery.");
     }
-    text.push_str(" Without the delivery the step fails, even if the result is in your answer.");
+    if state.outputs.iter().any(|s| !s.slot.optional) {
+        text.push_str(
+            " Without the delivery the step fails, even if the result is in your answer.",
+        );
+    }
     text
 }
 

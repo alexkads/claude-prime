@@ -1,286 +1,146 @@
-//! Read a machine directory into a [`Machine`].
+//! Reads a flow folder into a [`Machine`].
 //!
-//! Loading parses `machine.toml`, reads every file it names, and checks each
-//! state on its own. [`crate::graph`] then checks how the states fit
-//! together. Both collect every problem instead of stopping at the first,
-//! so one check lists everything to fix.
+//! Loading parses `machine.toml`, reads every file it names and checks each step on its own.
+//! [`crate::graph`] then checks how the steps fit together. Nothing stops at the first problem: what is
+//! broken gets a placeholder, so that one check lists everything there is to fix.
+
+pub(crate) mod step;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
-use serde::Deserialize;
-use serde_json::Value;
-use toml::Spanned;
+use toml::de::DeValue;
 
+use crate::document::{Document, Table, to_json, value_kind};
 use crate::duration::parse_duration_ms;
-use crate::limits::{
-    FOREACH_MAX, MAX_CHILDREN, MAX_ENTRIES, MAX_PARALLEL, MAX_RETRIES, MAX_STATES, MAX_TRANSITIONS,
-};
-use crate::machine::{
-    Agent, Diagnostic, FORMAT_VERSION, FailurePolicy, Foreach, Input, Machine, Output, Param,
-    PythonCall, Route, Rubric, RubricRule, RunSettings, State, Work,
-};
-use crate::types::{self, Records, Slot, Type, parse_slot, parse_type, record_names};
+use crate::limits::{MAX_CHILDREN, MAX_PARALLEL, MAX_STATES, MAX_TRANSITIONS};
+use crate::machine::{Diagnostic, FORMAT_VERSION, FailurePolicy, Machine, Param, RunSettings};
+use crate::say;
+use crate::suggest::did_you_mean;
+use crate::types::{self, Records, Slot, Type, check_value, parse_slot, record_names};
 
 pub const MACHINE_FILE: &str = "machine.toml";
 pub(crate) const CONTEXT_FILE: &str = "prompts/_context.md";
 
-const LABEL_MAX_CHARS: usize = 64;
-const SEVERITIES: [&str; 4] = ["blocker", "major", "minor", "nit"];
-
-/// Entries of a TOML table in the order the file wrote them.
-///
-/// `toml` keeps tables sorted, so order comes from the
-/// keys' spans.
-type Ordered<V> = BTreeMap<Spanned<String>, V>;
-
-fn in_file_order<V>(table: Ordered<V>) -> Vec<(String, V)> {
-    let mut entries: Vec<(Spanned<String>, V)> = table.into_iter().collect();
-    entries.sort_by_key(|(key, _)| key.span().start);
-    entries
-        .into_iter()
-        .map(|(key, value)| (key.into_inner(), value))
-        .collect()
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawMachine {
-    #[expect(dead_code, reason = "read and checked before this struct parses")]
-    format: i64,
-    name: String,
-    version: i64,
-    description: String,
-    #[serde(default)]
-    params: Ordered<RawParam>,
-    #[serde(default)]
-    run: RawRun,
-    #[serde(default)]
-    roles: BTreeMap<String, RawRole>,
-    #[serde(default)]
-    types: BTreeMap<String, Ordered<String>>,
-    #[serde(default)]
-    states: Ordered<RawState>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawParam {
-    #[serde(rename = "type")]
-    ty: String,
-    default: Option<toml::Value>,
-    description: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct RawRun {
-    budget: Option<String>,
-    max_parallel: Option<i64>,
-    max_children: Option<i64>,
-    max_transitions: Option<i64>,
-    failure_policy: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRole {
-    model: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawState {
-    #[serde(default)]
-    entry: bool,
-    kind: Option<String>,
-    agent: Option<RawAgent>,
-    run: Option<String>,
-    #[serde(default)]
-    inputs: Ordered<String>,
-    #[serde(default)]
-    outputs: Ordered<String>,
-    next: Option<OneOrMany>,
-    route: Option<BTreeMap<String, String>>,
-    #[serde(default)]
-    join: Vec<String>,
-    max_entries: Option<i64>,
-    retries: Option<i64>,
-    budget: Option<String>,
-    failure_policy: Option<String>,
-    foreach: Option<RawForeach>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAgent {
-    prompt: String,
-    role: Option<String>,
-    model: Option<String>,
-    name: Option<String>,
-    rubric: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawForeach {
-    over: String,
-    max: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OneOrMany {
-    One(String),
-    Many(Vec<String>),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRubric {
-    #[serde(default)]
-    rule: Vec<RawRule>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRule {
-    id: String,
-    check: String,
-    default: String,
-}
-
-/// Load and check one machine directory.
+/// Loads and checks one flow folder.
 ///
 /// # Errors
-/// Returns every problem found, in file order.
+/// Every problem found, in the order of the files.
 pub fn load_machine_dir(dir: &Path) -> Result<Machine, Vec<Diagnostic>> {
-    let text = std::fs::read_to_string(dir.join(MACHINE_FILE)).map_err(|error| {
-        vec![Diagnostic::new(
-            MACHINE_FILE,
-            "",
-            format!("cannot read {}: {error}", dir.join(MACHINE_FILE).display()),
-        )]
-    })?;
-    let machine = parse_machine(dir, &text)?;
-    let problems = crate::graph::check(&machine);
-    if problems.is_empty() {
-        Ok(machine)
-    } else {
-        Err(problems)
-    }
-}
-
-fn parse_machine(dir: &Path, text: &str) -> Result<Machine, Vec<Diagnostic>> {
-    let syntax = |error: toml::de::Error| {
-        vec![Diagnostic::new(
-            MACHINE_FILE,
-            "",
-            error.message().trim().to_string() + &line_suffix(text, error.span()),
-        )]
-    };
-    let table: toml::Table = toml::from_str(text).map_err(syntax)?;
-    match table.get("format") {
-        Some(toml::Value::Integer(FORMAT_VERSION)) => {}
-        Some(toml::Value::Integer(newer)) if *newer > FORMAT_VERSION => {
-            return Err(vec![Diagnostic::new(
-                MACHINE_FILE,
-                "format",
-                format!(
-                    "format {newer} is newer than this version reads (format {FORMAT_VERSION}); update the mod"
-                ),
-            )]);
-        }
-        Some(other) => {
-            return Err(vec![Diagnostic::new(
-                MACHINE_FILE,
-                "format",
-                format!("expected format = {FORMAT_VERSION}, got {other}"),
-            )]);
-        }
-        None => {
-            return Err(vec![Diagnostic::new(
-                MACHINE_FILE,
-                "format",
-                format!("missing; the first line of machine.toml is format = {FORMAT_VERSION}"),
-            )]);
-        }
-    }
-    let raw: RawMachine = toml::from_str(text).map_err(syntax)?;
     let mut problems = Vec::new();
-    let machine = build_machine(dir, raw, &mut problems);
+    let Some(text) = read_text_file(dir, MACHINE_FILE, "", &mut problems) else {
+        return Err(problems);
+    };
+    let document = Document::parse(MACHINE_FILE, &text).map_err(|problem| vec![problem])?;
+    // Another version of the format would fail everywhere, and only this says why.
+    if let Err(mut problem) = check_format(&document.root()) {
+        document.locate(std::slice::from_mut(&mut problem));
+        return Err(vec![problem]);
+    }
+    let machine = build_machine(dir, &document.root(), &mut problems);
+    crate::graph::check(&machine, &mut problems);
     if problems.is_empty() {
-        Ok(machine)
-    } else {
-        Err(problems)
+        return Ok(machine);
+    }
+    document.locate(&mut problems);
+    problems.sort_by(|a, b| {
+        let place = |p: &Diagnostic| (p.file != MACHINE_FILE, p.file.clone(), p.line);
+        place(a).cmp(&place(b))
+    });
+    problems.dedup();
+    Err(problems)
+}
+
+fn check_format(root: &Table) -> Result<(), Diagnostic> {
+    let problem = |message| Err(Diagnostic::new(MACHINE_FILE, "format", message));
+    let Some(value) = root.get("format") else {
+        return problem(say!(
+            "missing; the first line of the file is format = {FORMAT_VERSION}",
+            "faltou; a primeira linha do arquivo é format = {FORMAT_VERSION}",
+            "falta; la primera línea del archivo es format = {FORMAT_VERSION}"
+        ));
+    };
+    match root.integer("format", &mut Vec::new()) {
+        Some(FORMAT_VERSION) => Ok(()),
+        Some(newer) if newer > FORMAT_VERSION => problem(say!(
+            "this flow uses format {newer}, and this version of the mod reads up to {FORMAT_VERSION}; update the mod",
+            "este fluxo usa o formato {newer}, e esta versão do mod lê até o {FORMAT_VERSION}; atualize o mod",
+            "este flujo usa el formato {newer}, y esta versión del mod lee hasta el {FORMAT_VERSION}; actualiza el mod"
+        )),
+        _ => {
+            let got = value_kind(value);
+            problem(say!(
+                "expected {FORMAT_VERSION}, got {got}",
+                "esperava {FORMAT_VERSION}, veio {got}",
+                "esperaba {FORMAT_VERSION}, llegó {got}"
+            ))
+        }
     }
 }
 
-fn line_suffix(text: &str, span: Option<std::ops::Range<usize>>) -> String {
-    span.map_or_else(String::new, |span| {
-        let line = text[..span.start.min(text.len())].matches('\n').count() + 1;
-        format!(" (line {line})")
-    })
-}
-
-fn build_machine(dir: &Path, raw: RawMachine, problems: &mut Vec<Diagnostic>) -> Machine {
-    let mut report =
-        |at: &str, message: String| problems.push(Diagnostic::new(MACHINE_FILE, at, message));
-    if !is_machine_name(&raw.name) {
-        report(
+fn build_machine(dir: &Path, root: &Table, problems: &mut Vec<Diagnostic>) -> Machine {
+    root.only(
+        &[
+            "format",
             "name",
-            format!(
-                "{:?} is not a machine name: lowercase letters, digits and -, at most 64 characters",
-                raw.name
-            ),
+            "version",
+            "description",
+            "params",
+            "run",
+            "roles",
+            "types",
+            "states",
+        ],
+        problems,
+    );
+    let name = root.required_text("name", problems).unwrap_or_default();
+    if root.get("name").is_some_and(|name| name.as_str().is_some()) && !is_machine_name(&name) {
+        let message = say!(
+            "{name:?} is not a name for a flow; use lowercase letters, digits and -, up to 64 characters",
+            "{name:?} não serve como nome de fluxo; use letras minúsculas, dígitos e -, até 64 caracteres",
+            "{name:?} no sirve como nombre de flujo; usa letras minúsculas, dígitos y -, hasta 64 caracteres"
         );
+        root.report("name", message, problems);
     }
-    let version = u64::try_from(raw.version)
-        .ok()
-        .filter(|v| *v >= 1)
-        .unwrap_or_else(|| {
-            report(
-                "version",
-                format!("must be a positive integer, got {}", raw.version),
-            );
-            1
-        });
-    if raw.description.trim().is_empty() {
-        report("description", "cannot be empty".to_string());
-    }
+    root.required("version", problems);
+    let version = bounded(root, "version", 1, i64::MAX, problems).unwrap_or(1);
+    root.required("description", problems);
+    let description = filled_text(root, "description", problems).unwrap_or_default();
 
-    let records = build_records(raw.types, problems);
-    let params = build_params(raw.params, &records, problems);
-    let run = build_run(raw.run, problems);
-    let roles = raw.roles;
-    let context = read_text_file(dir, CONTEXT_FILE, "", problems, Presence::Optional);
+    let records = build_records(root, problems);
+    let params = build_params(root, &records, problems);
+    let run = build_run(root, problems);
+    let roles = build_roles(root, problems);
+    let context = dir
+        .join(CONTEXT_FILE)
+        .exists()
+        .then(|| read_text_file(dir, CONTEXT_FILE, "", problems))
+        .flatten();
 
     let mut states = Vec::new();
-    let raw_states = in_file_order(raw.states);
-    if raw_states.is_empty() {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            "states",
-            "a machine needs at least one state",
-        ));
-    }
-    if raw_states.len() > MAX_STATES {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            "states",
-            format!("at most {MAX_STATES} states, got {}", raw_states.len()),
-        ));
-    }
-    for (id, raw_state) in raw_states {
-        if let Some(state) = build_state(dir, &id, raw_state, &roles, &records, problems) {
-            states.push(state);
+    if let Some(table) = root.table("states", problems) {
+        for (id, _) in table.entries() {
+            if let Some(state) = table.table(id, problems) {
+                states.push(step::build_state(
+                    dir, id, &state, &roles, &records, problems,
+                ));
+            }
+        }
+        let count = table.entries().count();
+        if count > MAX_STATES {
+            let message = say!(
+                "at most {MAX_STATES} steps, and there are {count}",
+                "no máximo {MAX_STATES} etapas, e há {count}",
+                "como máximo {MAX_STATES} pasos, y hay {count}"
+            );
+            root.report("states", message, problems);
         }
     }
     Machine {
         dir: dir.to_path_buf(),
-        name: raw.name,
+        name,
         version,
-        description: raw.description,
+        description,
         params,
         run,
         records,
@@ -298,13 +158,6 @@ fn is_state_id(text: &str) -> bool {
     text.len() <= 64 && types::is_word(text) && !text.contains('_')
 }
 
-/// Python's lowercase keywords. An output name is a name a Python step can use as a variable.
-const PYTHON_KEYWORDS: [&str; 32] = [
-    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
-    "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
-    "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
-];
-
 /// A name usable as a Python identifier and a prompt placeholder.
 pub(crate) fn is_identifier(text: &str) -> bool {
     let mut chars = text.chars();
@@ -314,100 +167,110 @@ pub(crate) fn is_identifier(text: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-fn build_records(
-    raw: BTreeMap<String, Ordered<String>>,
-    problems: &mut Vec<Diagnostic>,
-) -> Records {
+/// Reports `name`, an entry of `table`, when it is not an identifier.
+fn check_identifier(table: &Table, name: &str, problems: &mut Vec<Diagnostic>) -> bool {
+    let fits = is_identifier(name);
+    if !fits {
+        let message = say!(
+            "{name:?} is not a valid name here; use lowercase letters, digits and _",
+            "{name:?} não é um nome válido aqui; use letras minúsculas, dígitos e _",
+            "{name:?} no es un nombre válido aquí; usa letras minúsculas, dígitos y _"
+        );
+        table.report(name, message, problems);
+    }
+    fits
+}
+
+/// The type of an output or of a field: `"text"`, or `{ type = "text", description = "..." }`. One that is
+/// broken is reported and becomes `json`, which fits everywhere.
+fn read_slot(table: &Table, key: &str, problems: &mut Vec<Diagnostic>) -> Slot {
+    let mut slot = Slot {
+        ty: Type::Json,
+        optional: false,
+        description: None,
+    };
+    match table.get(key) {
+        Some(DeValue::String(text)) => match parse_slot(text) {
+            Ok(parsed) => slot = parsed,
+            Err(error) => table.report(key, error, problems),
+        },
+        Some(DeValue::Table(_)) => {
+            if let Some(inner) = table.table(key, problems) {
+                inner.only(&["type", "description"], problems);
+                if let Some(text) = inner.required_text("type", problems) {
+                    match parse_slot(&text) {
+                        Ok(parsed) => slot = parsed,
+                        Err(error) => inner.report("type", error, problems),
+                    }
+                }
+                slot.description = filled_text(&inner, "description", problems)
+                    .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+        }
+        Some(other) => {
+            let got = value_kind(other);
+            let message = say!(
+                "expected a type, as \"text\" or {{ type = \"text\", description = \"...\" }}, got {got}",
+                "esperava um tipo, como \"text\" ou {{ type = \"text\", description = \"...\" }}, veio {got}",
+                "esperaba un tipo, como \"text\" o {{ type = \"text\", description = \"...\" }}, llegó {got}"
+            );
+            table.report(key, message, problems);
+        }
+        None => {}
+    }
+    slot
+}
+
+fn build_records(root: &Table, problems: &mut Vec<Diagnostic>) -> Records {
     let mut records = Records::default();
-    for (name, fields) in raw {
-        let at = format!("types.{name}");
-        if !types::is_word(&name) || is_builtin_type_name(&name) {
-            problems.push(Diagnostic::new(MACHINE_FILE, &at, format!("{name:?} cannot name a record: use a lowercase word that is not a built-in type")));
+    let Some(table) = root.table("types", problems) else {
+        return records;
+    };
+    for (name, _) in table.entries() {
+        let Some(fields) = table.table(name, problems) else {
+            continue;
+        };
+        if !types::is_word(name) || types::is_builtin(name) {
+            let message = say!(
+                "{name:?} cannot name a record; use a lowercase word that is not a type of the format",
+                "{name:?} não pode ser o nome de um registro; use uma palavra minúscula que não seja um tipo do formato",
+                "{name:?} no puede ser el nombre de un registro; usa una palabra en minúsculas que no sea un tipo del formato"
+            );
+            table.report(name, message, problems);
             continue;
         }
-        let mut parsed = Vec::new();
-        for (field, text) in in_file_order(fields) {
-            if !is_identifier(&field) {
-                problems.push(Diagnostic::new(
-                    MACHINE_FILE,
-                    format!("{at}.{field}"),
-                    "field names are lowercase identifiers (a-z, 0-9, _)",
-                ));
-                continue;
-            }
-            match parse_slot(&text) {
-                Ok(slot) => parsed.push((field, slot)),
-                Err(error) => problems.push(Diagnostic::new(
-                    MACHINE_FILE,
-                    format!("{at}.{field}"),
-                    error,
-                )),
-            }
-        }
-        if parsed.is_empty() {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                &at,
+        if fields.entries().next().is_none() {
+            let message = say!(
                 "a record needs at least one field",
-            ));
+                "um registro precisa de pelo menos um campo",
+                "un registro necesita al menos un campo"
+            );
+            table.report(name, message, problems);
         }
-        records.0.insert(name, parsed);
+        let mut slots = Vec::new();
+        for (field, _) in fields.entries() {
+            if check_identifier(&fields, field, problems) {
+                slots.push((field.to_string(), read_slot(&fields, field, problems)));
+            }
+        }
+        records.0.insert(name.to_string(), slots);
     }
     for (name, fields) in &records.0 {
         for (field, slot) in fields {
-            for referenced in record_names(&slot.ty) {
-                if !records.0.contains_key(referenced) {
-                    problems.push(Diagnostic::new(
-                        MACHINE_FILE,
-                        format!("types.{name}.{field}"),
-                        format!(
-                            "unknown type {referenced:?}; declare it under [types.{referenced}]"
-                        ),
-                    ));
-                }
+            if let Some(error) = types::unknown_record(&slot.ty, &records) {
+                table.report(&format!("{name}.{field}"), error, problems);
             }
         }
         if refers_to(&records, name, name, &mut BTreeSet::new()) {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                format!("types.{name}"),
-                "a record cannot contain itself, directly or through another record",
-            ));
+            let message = say!(
+                "a record cannot contain itself, directly or through another one",
+                "um registro não pode conter a si mesmo, direto ou por meio de outro",
+                "un registro no puede contenerse a sí mismo, directamente o a través de otro"
+            );
+            table.report(name, message, problems);
         }
     }
     records
-}
-
-fn is_builtin_type_name(name: &str) -> bool {
-    matches!(
-        name,
-        "text" | "int" | "float" | "bool" | "file" | "json" | "enum" | "list"
-    )
-}
-
-/// The value path of a `file` inside a list or a record field of `ty`
-/// (`report[]`, `report.findings[].at`), or `None`. Only an output of type `file`
-/// is copied on delivery, so a nested one would reach later steps as the path
-/// of the subagent that wrote it.
-fn nested_file(
-    ty: &Type,
-    records: &Records,
-    path: String,
-    nested: bool,
-    seen: &mut BTreeSet<String>,
-) -> Option<String> {
-    match ty {
-        Type::File => nested.then_some(path),
-        Type::List(item) => nested_file(item, records, format!("{path}[]"), true, seen),
-        Type::Record(name) if seen.insert(name.clone()) => records
-            .fields(name)
-            .unwrap_or_default()
-            .iter()
-            .find_map(|(field, slot)| {
-                nested_file(&slot.ty, records, format!("{path}.{field}"), true, seen)
-            }),
-        _ => None,
-    }
 }
 
 fn refers_to(records: &Records, from: &str, target: &str, seen: &mut BTreeSet<String>) -> bool {
@@ -425,693 +288,236 @@ fn refers_to(records: &Records, from: &str, target: &str, seen: &mut BTreeSet<St
         })
 }
 
-fn build_params(
-    raw: Ordered<RawParam>,
-    records: &Records,
-    problems: &mut Vec<Diagnostic>,
-) -> Vec<Param> {
+fn build_params(root: &Table, records: &Records, problems: &mut Vec<Diagnostic>) -> Vec<Param> {
     let mut params = Vec::new();
-    for (name, param) in in_file_order(raw) {
-        let at = format!("params.{name}");
-        if !is_identifier(&name) {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                &at,
-                "param names are lowercase identifiers (a-z, 0-9, _)",
-            ));
+    let Some(table) = root.table("params", problems) else {
+        return params;
+    };
+    for (name, _) in table.entries() {
+        let is_name = check_identifier(&table, name, problems);
+        let Some(param) = table.table(name, problems) else {
             continue;
-        }
-        let ty = match parse_type(&param.ty) {
-            Ok(ty) => ty,
-            Err(error) => {
-                problems.push(Diagnostic::new(MACHINE_FILE, format!("{at}.type"), error));
-                continue;
-            }
         };
-        if let Some(missing) = record_names(&ty)
-            .into_iter()
-            .find(|name| !records.0.contains_key(*name))
-        {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                format!("{at}.type"),
-                format!("unknown type {missing:?}"),
-            ));
-            continue;
+        param.only(&["type", "default", "description"], problems);
+        param.required("type", problems);
+        let slot = read_slot(&param, "type", problems);
+        if slot.optional {
+            let message = say!(
+                "a parameter has no ?; give it a default to make it optional",
+                "um parâmetro não tem ?; dê um default para ele ser opcional",
+                "un parámetro no lleva ?; dale un default para que sea opcional"
+            );
+            param.report("type", message, problems);
         }
-        let default = param.default.map(|value| {
-            let json = toml_to_json(value);
-            if let Err(error) = types::check_value(&ty, &json, records, &format!("{at}.default")) {
-                problems.push(Diagnostic::new(MACHINE_FILE, "", error));
-            }
-            json
-        });
-        params.push(Param {
-            name,
-            ty,
-            default,
-            description: param.description,
-        });
+        let mut ty = slot.ty;
+        if let Some(error) = types::unknown_record(&ty, records) {
+            param.report("type", error, problems);
+            ty = Type::Json;
+        }
+        let default = param.get("default").map(to_json);
+        if let Some(value) = &default
+            && let Err(error) = check_value(&ty, value, records, "default")
+        {
+            param.report(&error.path, error.reason, problems);
+        }
+        let description = param.text("description", problems);
+        if is_name {
+            params.push(Param {
+                name: name.to_string(),
+                ty,
+                default,
+                description,
+            });
+        }
     }
     params
 }
 
-fn toml_to_json(value: toml::Value) -> Value {
-    match value {
-        toml::Value::String(text) => Value::String(text),
-        toml::Value::Integer(number) => Value::from(number),
-        toml::Value::Float(number) => Value::from(number),
-        toml::Value::Boolean(flag) => Value::Bool(flag),
-        toml::Value::Datetime(datetime) => Value::String(datetime.to_string()),
-        toml::Value::Array(items) => Value::Array(items.into_iter().map(toml_to_json).collect()),
-        toml::Value::Table(table) => Value::Object(
-            table
-                .into_iter()
-                .map(|(key, value)| (key, toml_to_json(value)))
-                .collect(),
-        ),
-    }
-}
-
-fn build_run(raw: RawRun, problems: &mut Vec<Diagnostic>) -> RunSettings {
+fn build_run(root: &Table, problems: &mut Vec<Diagnostic>) -> RunSettings {
+    let Some(run) = root.table("run", problems) else {
+        return RunSettings::default();
+    };
+    run.only(
+        &[
+            "budget",
+            "max_parallel",
+            "max_children",
+            "max_transitions",
+            "failure_policy",
+        ],
+        problems,
+    );
     RunSettings {
-        budget_ms: raw
-            .budget
-            .and_then(|text| duration(&text, "run.budget", problems)),
-        max_parallel: raw
-            .max_parallel
-            .and_then(|value| bounded(value, 1, MAX_PARALLEL, "run.max_parallel", problems)),
-        max_children: raw
-            .max_children
-            .and_then(|value| bounded(value, 1, MAX_CHILDREN, "run.max_children", problems)),
-        max_transitions: raw
-            .max_transitions
-            .and_then(|value| bounded(value, 1, MAX_TRANSITIONS, "run.max_transitions", problems)),
-        failure_policy: raw
-            .failure_policy
-            .and_then(|text| policy(&text, "run.failure_policy", problems)),
+        budget_ms: duration(&run, "budget", problems),
+        max_parallel: bounded(&run, "max_parallel", 1, MAX_PARALLEL, problems),
+        max_children: bounded(&run, "max_children", 1, MAX_CHILDREN, problems),
+        max_transitions: bounded(&run, "max_transitions", 1, MAX_TRANSITIONS, problems),
+        failure_policy: policy(&run, problems),
     }
 }
 
-fn duration(text: &str, at: &str, problems: &mut Vec<Diagnostic>) -> Option<u64> {
-    parse_duration_ms(text)
-        .map_err(|error| problems.push(Diagnostic::new(MACHINE_FILE, at, error)))
+/// The model of each role, or `None` when it is broken.
+type Roles = BTreeMap<String, Option<String>>;
+
+fn build_roles(root: &Table, problems: &mut Vec<Diagnostic>) -> Roles {
+    let mut roles = Roles::new();
+    let Some(table) = root.table("roles", problems) else {
+        return roles;
+    };
+    for (name, _) in table.entries() {
+        let model = table.table(name, problems).and_then(|role| {
+            role.only(&["model"], problems);
+            role.required("model", problems);
+            read_model(&role, problems)
+        });
+        roles.insert(name.to_string(), model);
+    }
+    roles
+}
+
+const MODELS: [&str; 4] = ["haiku", "sonnet", "opus", "fable"];
+
+/// What the mod can ask Claude Code for.
+fn read_model(table: &Table, problems: &mut Vec<Diagnostic>) -> Option<String> {
+    let model = table.text("model", problems)?;
+    let accepted = MODELS.contains(&model.as_str())
+        || model
+            .strip_prefix("claude-")
+            .is_some_and(|rest| !rest.is_empty());
+    if accepted {
+        return Some(model);
+    }
+    let hint = did_you_mean(&model, MODELS);
+    let message = say!(
+        "{model:?} is not a model that runs here{hint}; use haiku, sonnet, opus, fable or a claude-* id",
+        "{model:?} não é um modelo que roda aqui{hint}; use haiku, sonnet, opus, fable ou um id claude-*",
+        "{model:?} no es un modelo que se ejecute aquí{hint}; usa haiku, sonnet, opus, fable o un id claude-*"
+    );
+    table.report("model", message, problems);
+    None
+}
+
+/// A text with something in it.
+fn filled_text(table: &Table, key: &str, problems: &mut Vec<Diagnostic>) -> Option<String> {
+    let text = table.text(key, problems)?;
+    if text.trim().is_empty() {
+        let message = say!(
+            "cannot be empty",
+            "não pode ficar vazio",
+            "no puede quedar vacío"
+        );
+        table.report(key, message, problems);
+        return None;
+    }
+    Some(text)
+}
+
+fn duration(table: &Table, key: &str, problems: &mut Vec<Diagnostic>) -> Option<u64> {
+    let text = table.text(key, problems)?;
+    parse_duration_ms(&text)
+        .map_err(|error| table.report(key, error, problems))
         .ok()
 }
 
 fn bounded(
-    value: i64,
+    table: &Table,
+    key: &str,
     low: i64,
     high: i64,
-    at: &str,
     problems: &mut Vec<Diagnostic>,
 ) -> Option<u64> {
+    let value = table.integer(key, problems)?;
     if (low..=high).contains(&value) {
-        u64::try_from(value).ok()
-    } else {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            at,
-            format!("must be {low} to {high}, got {value}"),
-        ));
-        None
+        return u64::try_from(value).ok();
     }
+    let message = if high == i64::MAX {
+        say!(
+            "must be {low} or more, got {value}",
+            "precisa ser {low} ou mais, veio {value}",
+            "debe ser {low} o más, llegó {value}"
+        )
+    } else {
+        say!(
+            "must be {low} to {high}, got {value}",
+            "precisa ser de {low} a {high}, veio {value}",
+            "debe ser de {low} a {high}, llegó {value}"
+        )
+    };
+    table.report(key, message, problems);
+    None
 }
 
-fn policy(text: &str, at: &str, problems: &mut Vec<Diagnostic>) -> Option<FailurePolicy> {
-    let parsed = FailurePolicy::parse(text);
+fn policy(table: &Table, problems: &mut Vec<Diagnostic>) -> Option<FailurePolicy> {
+    let text = table.text("failure_policy", problems)?;
+    let parsed = FailurePolicy::parse(&text);
     if parsed.is_none() {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            at,
-            format!(
-                "{text:?} is not a failure policy: use {}",
-                FailurePolicy::NAMES.join(", ")
-            ),
-        ));
+        let hint = did_you_mean(&text, FailurePolicy::NAMES);
+        let names = FailurePolicy::NAMES.join(", ");
+        let message = say!(
+            "{text:?} is not a failure policy{hint}; use one of {names}",
+            "{text:?} não é uma política de falha{hint}; use uma destas: {names}",
+            "{text:?} no es una política de fallos{hint}; usa una de estas: {names}"
+        );
+        table.report("failure_policy", message, problems);
     }
     parsed
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Presence {
-    Required,
-    Optional,
-}
-
-/// Read a UTF-8 file the machine names. The path stays inside the dir.
+/// Reads a UTF-8 file that `at`, in `machine.toml`, names. The path stays inside the folder.
 fn read_text_file(
     dir: &Path,
     relative: &str,
     at: &str,
     problems: &mut Vec<Diagnostic>,
-    presence: Presence,
 ) -> Option<String> {
     let path = Path::new(relative);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-    {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            at,
-            format!("{relative:?} must be a relative path inside the machine directory"),
-        ));
-        return None;
-    }
     let full = dir.join(path);
-    // A relative in-dir path can still leave the dir through a symlink
-    // (`prompts/a.md -> /tmp/secret`), which would put outside content into
-    // a child prompt. An existing file must canonicalize under the machine
-    // dir; a missing one falls through to the read below, which reports it.
-    if let (Ok(dir_canonical), Ok(full_canonical)) = (dir.canonicalize(), full.canonicalize())
-        && !full_canonical.starts_with(&dir_canonical)
-    {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            at,
-            format!("{relative:?} escapes the machine directory (a symlink pointing outside it)"),
-        ));
+    let is_inside = !relative.is_empty()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        // A link (`prompts/a.md -> /tmp/secret`) would take an outside file to the prompt of a subagent.
+        // What does not exist has no real path, and the read below reports it.
+        && match (dir.canonicalize(), full.canonicalize()) {
+            (Ok(dir), Ok(full)) => full.starts_with(dir),
+            _ => true,
+        };
+    if !is_inside {
+        let message = say!(
+            "{relative:?} must be a file inside the folder of the flow, with a relative path",
+            "{relative:?} precisa ser um arquivo dentro da pasta do fluxo, com caminho relativo",
+            "{relative:?} debe ser un archivo dentro de la carpeta del flujo, con ruta relativa"
+        );
+        problems.push(Diagnostic::new(MACHINE_FILE, at, message));
         return None;
     }
-    match std::fs::read(&full) {
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(text) if text.trim().is_empty() => {
-                problems.push(Diagnostic::new(relative, "", "the file is empty"));
-                None
-            }
-            Ok(text) => Some(text),
-            Err(_) => {
-                problems.push(Diagnostic::new(relative, "", "not valid UTF-8"));
-                None
-            }
-        },
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound && presence == Presence::Optional =>
-        {
-            None
-        }
+    let bytes = match std::fs::read(&full) {
+        Ok(bytes) => bytes,
         Err(error) => {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                at,
-                format!("cannot read {relative}: {error}"),
-            ));
-            None
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pass over a state's keys in declaration order; each arm is a few lines"
-)]
-fn build_state(
-    dir: &Path,
-    id: &str,
-    raw: RawState,
-    roles: &BTreeMap<String, RawRole>,
-    records: &Records,
-    problems: &mut Vec<Diagnostic>,
-) -> Option<State> {
-    let at = format!("states.{id}");
-    let start = problems.len();
-    let mut report = |key: &str, message: String| {
-        let path = if key.is_empty() {
-            at.clone()
-        } else {
-            format!("{at}.{key}")
-        };
-        problems.push(Diagnostic::new(MACHINE_FILE, path, message));
-    };
-    if !is_state_id(id) {
-        report(
-            "",
-            format!(
-                "{id:?} is not a state id: lowercase letters, digits and -, at most 64 characters"
-            ),
-        );
-    }
-
-    let work = match (raw.kind.as_deref(), raw.agent, raw.run) {
-        (None, Some(agent), None) => build_agent(dir, &at, agent, roles, problems).map(Work::Agent),
-        (Some("python"), None, Some(target)) => {
-            build_python(dir, &at, &target, problems).map(Work::Python)
-        }
-        (Some("python"), Some(_), _) => {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                &at,
-                "a python state has run = \"<file>.py:<function>\", not agent",
-            ));
-            None
-        }
-        (Some("python"), None, None) => {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                format!("{at}.run"),
-                "a python state needs run = \"nodes/<file>.py:<function>\"",
-            ));
-            None
-        }
-        (None, None, _) => {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                &at,
-                "a state runs an agent (agent = { prompt = ... }) or Python (kind = \"python\")",
-            ));
-            None
-        }
-        (None, Some(_), Some(_)) => {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                format!("{at}.run"),
-                "run belongs to python states; this state has agent",
-            ));
-            None
-        }
-        (Some(other), _, _) => {
-            problems.push(Diagnostic::new(MACHINE_FILE, format!("{at}.kind"), format!("{other:?} is not a state kind: leave kind out for an agent state, or use \"python\"")));
-            None
-        }
-    };
-
-    let mut inputs = Vec::new();
-    for (name, from) in in_file_order(raw.inputs) {
-        let key = format!("{at}.inputs.{name}");
-        if !is_identifier(&name) {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                &key,
-                "input names are lowercase identifiers (a-z, 0-9, _)",
-            ));
-            continue;
-        }
-        let (reference, optional) = match from.strip_suffix('?') {
-            Some(reference) => (reference, true),
-            None => (from.as_str(), false),
-        };
-        match reference.split_once('.') {
-            Some((state, port)) if !state.is_empty() && !port.is_empty() && !port.contains('.') => inputs.push(Input {
-                name,
-                state: state.to_string(),
-                port: port.to_string(),
-                optional,
-            }),
-            _ => problems.push(Diagnostic::new(MACHINE_FILE, &key, format!("{from:?} must name a state's output as \"<state>.<port>\" (add ? when optional)"))),
-        }
-    }
-
-    let mut outputs = Vec::new();
-    for (name, text) in in_file_order(raw.outputs) {
-        let key = format!("{at}.outputs.{name}");
-        if !is_identifier(&name) || PYTHON_KEYWORDS.contains(&name.as_str()) {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                &key,
-                "output names are lowercase identifiers (a-z, 0-9, _) and not Python keywords",
-            ));
-            continue;
-        }
-        match parse_slot(&text) {
-            Ok(slot) => {
-                if let Some(missing) = record_names(&slot.ty)
-                    .into_iter()
-                    .find(|name| !records.0.contains_key(*name))
-                {
-                    problems.push(Diagnostic::new(
-                        MACHINE_FILE,
-                        &key,
-                        format!("unknown type {missing:?}; declare it under [types.{missing}]"),
-                    ));
-                } else if slot.optional {
-                    problems.push(Diagnostic::new(
-                        MACHINE_FILE,
-                        &key,
-                        "optional outputs are not supported yet; every output is required",
-                    ));
-                } else if let Some(path) =
-                    nested_file(&slot.ty, records, name.clone(), false, &mut BTreeSet::new())
-                {
-                    problems.push(Diagnostic::new(MACHINE_FILE, &key, format!("file ports inside a list or a record are not supported yet ({path}); declare each file as an output of its own, which is copied on delivery")));
-                } else if matches!(&work, Some(Work::Python(_))) && slot.ty == Type::File {
-                    problems.push(Diagnostic::new(MACHINE_FILE, &key, "a python state cannot return a file output; only the files a subagent delivers are copied"));
-                } else {
-                    outputs.push(Output { name, slot });
-                }
-            }
-            Err(error) => problems.push(Diagnostic::new(MACHINE_FILE, &key, error)),
-        }
-    }
-
-    let next = match raw.next {
-        None => Vec::new(),
-        Some(OneOrMany::One(target)) => vec![target],
-        Some(OneOrMany::Many(targets)) => targets,
-    };
-    let route = raw
-        .route
-        .and_then(|table| build_route(&at, table, problems));
-    let max_entries = raw.max_entries.and_then(|value| {
-        bounded(
-            value,
-            1,
-            MAX_ENTRIES,
-            &format!("{at}.max_entries"),
-            problems,
-        )
-    });
-    let retries = raw
-        .retries
-        .and_then(|value| bounded(value, 0, MAX_RETRIES, &format!("{at}.retries"), problems));
-    let budget_ms = raw
-        .budget
-        .and_then(|text| duration(&text, &format!("{at}.budget"), problems));
-    let failure_policy = raw
-        .failure_policy
-        .and_then(|text| policy(&text, &format!("{at}.failure_policy"), problems));
-    let foreach = raw.foreach.and_then(|foreach| {
-        bounded(
-            foreach.max,
-            1,
-            FOREACH_MAX,
-            &format!("{at}.foreach.max"),
-            problems,
-        )
-        .map(|max| Foreach {
-            over: foreach.over,
-            max,
-        })
-    });
-
-    let work = work?;
-    (problems.len() == start).then(|| State {
-        id: id.to_string(),
-        entry: raw.entry,
-        work,
-        inputs,
-        outputs,
-        next,
-        route,
-        join: raw.join,
-        max_entries,
-        retries,
-        budget_ms,
-        failure_policy,
-        foreach,
-    })
-}
-
-fn build_agent(
-    dir: &Path,
-    at: &str,
-    raw: RawAgent,
-    roles: &BTreeMap<String, RawRole>,
-    problems: &mut Vec<Diagnostic>,
-) -> Option<Agent> {
-    let start = problems.len();
-    let model = match (&raw.role, raw.model) {
-        (Some(role), None) => match roles.get(role) {
-            Some(found) if found.model.trim().is_empty() => {
-                problems.push(Diagnostic::new(
-                    MACHINE_FILE,
-                    format!("roles.{role}.model"),
-                    "cannot be empty",
-                ));
-                None
-            }
-            Some(found) => Some(found.model.clone()),
-            None => {
-                let known: Vec<&str> = roles.keys().map(String::as_str).collect();
-                problems.push(Diagnostic::new(
-                    MACHINE_FILE,
-                    format!("{at}.agent.role"),
-                    format!(
-                        "unknown role {role:?} (declared: {})",
-                        if known.is_empty() {
-                            "none".to_string()
-                        } else {
-                            known.join(", ")
-                        }
-                    ),
-                ));
-                None
-            }
-        },
-        (Some(_), Some(_)) => {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                format!("{at}.agent"),
-                "name a role or a model, not both",
-            ));
-            None
-        }
-        (None, model) => model,
-    };
-    for (key, value) in [("model", &model), ("name", &raw.name)] {
-        if value.as_deref().is_some_and(|text| text.trim().is_empty()) {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                format!("{at}.agent.{key}"),
-                "cannot be empty",
-            ));
-        }
-    }
-    if let Some(label) = &raw.name
-        && label.chars().count() > LABEL_MAX_CHARS
-    {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            format!("{at}.agent.name"),
-            format!("at most {LABEL_MAX_CHARS} characters"),
-        ));
-    }
-    if Path::new(&raw.prompt)
-        .extension()
-        .is_none_or(|ext| ext != "md")
-    {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            format!("{at}.agent.prompt"),
-            format!(
-                "{:?} must be a Markdown file (prompts/<name>.md)",
-                raw.prompt
-            ),
-        ));
-    }
-    let prompt = read_text_file(
-        dir,
-        &raw.prompt,
-        &format!("{at}.agent.prompt"),
-        problems,
-        Presence::Required,
-    );
-    let rubric = raw
-        .rubric
-        .as_deref()
-        .and_then(|file| load_rubric(dir, file, &format!("{at}.agent.rubric"), problems));
-    let prompt = prompt?;
-    (problems.len() == start).then_some(Agent {
-        prompt_file: raw.prompt,
-        prompt,
-        model,
-        label: raw.name,
-        rubric,
-    })
-}
-
-fn load_rubric(dir: &Path, file: &str, at: &str, problems: &mut Vec<Diagnostic>) -> Option<Rubric> {
-    let text = read_text_file(dir, file, at, problems, Presence::Required)?;
-    let raw: RawRubric = match toml::from_str(&text) {
-        Ok(raw) => raw,
-        Err(error) => {
-            problems.push(Diagnostic::new(
-                file,
-                "",
-                error.message().trim().to_string() + &line_suffix(&text, error.span()),
-            ));
+            let message = say!(
+                "cannot read {relative}: {error}",
+                "não consegui ler {relative}: {error}",
+                "no pude leer {relative}: {error}"
+            );
+            problems.push(Diagnostic::new(MACHINE_FILE, at, message));
             return None;
         }
     };
-    if raw.rule.is_empty() {
-        problems.push(Diagnostic::new(
-            file,
-            "",
-            "a rubric needs at least one [[rule]]",
-        ));
-        return None;
-    }
-    let start = problems.len();
-    let mut seen = BTreeSet::new();
-    for (index, rule) in raw.rule.iter().enumerate() {
-        let key = format!("rule[{index}]");
-        let id_ok = rule.id.split('.').all(types::is_word);
-        if !id_ok {
-            problems.push(Diagnostic::new(
-                file,
-                format!("{key}.id"),
-                format!(
-                    "{:?} is not a rule id: dotted lowercase words like tests.unpinned",
-                    rule.id
-                ),
-            ));
-        } else if !seen.insert(rule.id.as_str()) {
-            problems.push(Diagnostic::new(
-                file,
-                format!("{key}.id"),
-                format!("rule {:?} appears twice", rule.id),
-            ));
-        }
-        if rule.check.trim().is_empty() {
-            problems.push(Diagnostic::new(
-                file,
-                format!("{key}.check"),
-                "cannot be empty",
-            ));
-        }
-        if !SEVERITIES.contains(&rule.default.as_str()) {
-            problems.push(Diagnostic::new(
-                file,
-                format!("{key}.default"),
-                format!(
-                    "{:?} is not a severity: use {}",
-                    rule.default,
-                    SEVERITIES.join(", ")
-                ),
-            ));
-        }
-    }
-    (problems.len() == start).then(|| Rubric {
-        file: file.to_string(),
-        rules: raw
-            .rule
-            .into_iter()
-            .map(|rule| RubricRule {
-                id: rule.id,
-                check: rule.check,
-                default: rule.default,
-            })
-            .collect(),
-    })
-}
-
-fn build_python(
-    dir: &Path,
-    at: &str,
-    target: &str,
-    problems: &mut Vec<Diagnostic>,
-) -> Option<PythonCall> {
-    let key = format!("{at}.run");
-    let Some((file, function)) = target.rsplit_once(':') else {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            &key,
-            format!("{target:?} must be \"<file>.py:<function>\""),
-        ));
-        return None;
+    let message = match String::from_utf8(bytes) {
+        Ok(text) if !text.trim().is_empty() => return Some(text),
+        Ok(_) => say!(
+            "the file is empty",
+            "o arquivo está vazio",
+            "el archivo está vacío"
+        ),
+        Err(_) => say!(
+            "the file is not UTF-8 text",
+            "o arquivo não é um texto UTF-8",
+            "el archivo no es un texto UTF-8"
+        ),
     };
-    if Path::new(file).extension().is_none_or(|ext| ext != "py") || !is_identifier(function) {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            &key,
-            format!("{target:?} must be \"<file>.py:<function>\" with a lowercase function name"),
-        ));
-        return None;
-    }
-    let stem = Path::new(file)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or_default();
-    if !is_identifier(stem) {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            &key,
-            format!("{file:?}: the file name must be an importable module name (a-z, 0-9, _)"),
-        ));
-        return None;
-    }
-    let source = read_text_file(dir, file, &key, problems, Presence::Required)?;
-    let defines = source.lines().any(|line| {
-        let line = line.strip_prefix("async ").unwrap_or(line);
-        line.strip_prefix("def ")
-            .and_then(|rest| rest.strip_prefix(function))
-            .is_some_and(|rest| rest.trim_start().starts_with('('))
-    });
-    if !defines {
-        problems.push(Diagnostic::new(
-            file,
-            "",
-            format!("no top-level def {function}(...) in this file"),
-        ));
-        return None;
-    }
-    Some(PythonCall {
-        file: file.to_string(),
-        function: function.to_string(),
-    })
-}
-
-fn build_route(
-    at: &str,
-    mut table: BTreeMap<String, String>,
-    problems: &mut Vec<Diagnostic>,
-) -> Option<Route> {
-    let Some(on) = table.remove("on") else {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            format!("{at}.route"),
-            "a route needs on = \"<output>\" (or \"<output>.<field>\")",
-        ));
-        return None;
-    };
-    let (port, field) = match on.split_once('.') {
-        Some((port, field)) => (port.to_string(), Some(field.to_string())),
-        None => (on, None),
-    };
-    if table.is_empty() {
-        problems.push(Diagnostic::new(
-            MACHINE_FILE,
-            format!("{at}.route"),
-            "a route needs at least one <value> = \"<state>\" arm",
-        ));
-        return None;
-    }
-    Some(Route {
-        port,
-        field,
-        arms: table.into_iter().collect(),
-    })
-}
-
-/// The slot a route switches on, when it names a real output (and field).
-pub(crate) fn routed_slot<'a>(
-    state: &'a State,
-    route: &Route,
-    records: &'a Records,
-) -> Result<&'a Slot, String> {
-    let output = state
-        .output(&route.port)
-        .ok_or_else(|| format!("route on {:?}: this state has no such output", route.port))?;
-    let Some(field) = &route.field else {
-        return Ok(&output.slot);
-    };
-    let Type::Record(record) = &output.slot.ty else {
-        return Err(format!(
-            "route on {}.{field}: {} is not a record",
-            route.port, route.port
-        ));
-    };
-    records
-        .fields(record)
-        .and_then(|fields| fields.iter().find(|(name, _)| name == field))
-        .map(|(_, slot)| slot)
-        .ok_or_else(|| {
-            format!(
-                "route on {}.{field}: a {record} has no field {field:?}",
-                route.port
-            )
-        })
+    problems.push(Diagnostic::new(relative, "", message));
+    None
 }
 
 #[cfg(test)]

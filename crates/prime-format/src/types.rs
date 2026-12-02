@@ -11,6 +11,9 @@ use std::fmt::{self, Write as _};
 
 use serde_json::Value;
 
+use crate::say;
+use crate::suggest::did_you_mean;
+
 /// One type in the grammar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
@@ -18,7 +21,7 @@ pub enum Type {
     Int,
     Float,
     Bool,
-    /// A path to a file the state produced.
+    /// A path to a file the step produced.
     File,
     /// Any JSON value, unchecked.
     Json,
@@ -58,6 +61,22 @@ impl fmt::Display for Slot {
 pub struct Slot {
     pub ty: Type,
     pub optional: bool,
+    /// What the value is, for the subagent that delivers it.
+    pub description: Option<String>,
+}
+
+/// A value of the wrong type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    /// Where it is, as `verdict.findings[0].severity`.
+    pub path: String,
+    pub reason: String,
+}
+
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path, self.reason)
+    }
 }
 
 /// The declared records: name to its fields in declaration order.
@@ -79,17 +98,13 @@ const MAX_VALUE_DEPTH: usize = 64;
 /// # Errors
 /// Returns the reason the text is not a type.
 pub fn parse_slot(text: &str) -> Result<Slot, String> {
-    let trimmed = text.trim();
-    match trimmed.strip_suffix('?') {
-        Some(inner) => Ok(Slot {
-            ty: parse_type(inner)?,
-            optional: true,
-        }),
-        None => Ok(Slot {
-            ty: parse_type(trimmed)?,
-            optional: false,
-        }),
-    }
+    let text = text.trim();
+    let required = text.strip_suffix('?');
+    Ok(Slot {
+        ty: parse_type(required.unwrap_or(text))?,
+        optional: required.is_some(),
+        description: None,
+    })
 }
 
 /// Parse a type with no `?`.
@@ -106,12 +121,18 @@ pub fn parse_type(text: &str) -> Result<Type, String> {
         for raw in body.split(',') {
             let value = raw.trim();
             if !is_word(value) {
-                return Err(format!(
-                    "{text:?}: enum values are lowercase words (a-z, 0-9, _ and -), got {value:?}"
+                return Err(say!(
+                    "{text:?}: the values of an enum are lowercase words (a-z, 0-9, _ and -), and {value:?} is not one",
+                    "{text:?}: os valores de um enum são palavras minúsculas (a-z, 0-9, _ e -), e {value:?} não é uma",
+                    "{text:?}: los valores de un enum son palabras en minúsculas (a-z, 0-9, _ y -), y {value:?} no lo es"
                 ));
             }
             if values.iter().any(|seen| seen == value) {
-                return Err(format!("{text:?}: enum value {value:?} appears twice"));
+                return Err(say!(
+                    "{text:?}: {value:?} appears twice",
+                    "{text:?}: {value:?} aparece duas vezes",
+                    "{text:?}: {value:?} aparece dos veces"
+                ));
             }
             values.push(value.to_string());
         }
@@ -122,8 +143,10 @@ pub fn parse_type(text: &str) -> Result<Type, String> {
         .and_then(|rest| rest.strip_suffix(']'))
     {
         if inner.trim_end().ends_with('?') {
-            return Err(format!(
-                "{text:?}: list items cannot be optional; an absent item is left out"
+            return Err(say!(
+                "{text:?}: the items of a list cannot be optional; what is absent is left out",
+                "{text:?}: os itens de uma lista não podem ser opcionais; o que falta fica de fora",
+                "{text:?}: los elementos de una lista no pueden ser opcionales; lo que falta queda fuera"
             ));
         }
         return Ok(Type::List(Box::new(parse_type(inner)?)));
@@ -135,13 +158,60 @@ pub fn parse_type(text: &str) -> Result<Type, String> {
         "bool" => Ok(Type::Bool),
         "file" => Ok(Type::File),
         "json" => Ok(Type::Json),
-        "" => Err("empty type".to_string()),
         name if is_word(name) => Ok(Type::Record(name.to_string())),
-        other => Err(format!(
-            "{other:?} is not a type: use text, int, float, bool, file, json, enum(a, b), list[T], \
-             or a record name from [types]"
-        )),
+        other => {
+            let hint = type_hint(other, &Records::default());
+            Err(say!(
+                "{other:?} is not a type{hint}; use text, int, float, bool, file, json, enum(a, b), list[T] or a record of [types]",
+                "{other:?} não é um tipo{hint}; use text, int, float, bool, file, json, enum(a, b), list[T] ou um registro de [types]",
+                "{other:?} no es un tipo{hint}; usa text, int, float, bool, file, json, enum(a, b), list[T] o un registro de [types]"
+            ))
+        }
     }
+}
+
+const SIMPLE: [&str; 6] = ["text", "int", "float", "bool", "file", "json"];
+
+pub(crate) fn is_builtin(name: &str) -> bool {
+    SIMPLE.contains(&name) || matches!(name, "enum" | "list")
+}
+
+/// The type the author probably meant, with the names other languages give.
+fn type_hint(name: &str, records: &Records) -> String {
+    let known = match name.to_lowercase().as_str() {
+        "string" | "str" => "text",
+        "integer" | "number" => "int",
+        "double" => "float",
+        "boolean" => "bool",
+        "path" => "file",
+        "object" | "any" | "dict" => "json",
+        _ => {
+            let records = records.0.keys().map(String::as_str);
+            return did_you_mean(name, SIMPLE.into_iter().chain(records));
+        }
+    };
+    did_you_mean(known, [known])
+}
+
+/// Why `ty` cannot be used: it names a record the flow does not have.
+pub(crate) fn unknown_record(ty: &Type, records: &Records) -> Option<String> {
+    let name = record_names(ty)
+        .into_iter()
+        .find(|name| !records.0.contains_key(*name))?;
+    let hint = type_hint(name, records);
+    Some(if hint.is_empty() {
+        say!(
+            "there is no type {name:?}; a record is declared in [types.{name}]",
+            "não existe o tipo {name:?}; um registro é declarado em [types.{name}]",
+            "no existe el tipo {name:?}; un registro se declara en [types.{name}]"
+        )
+    } else {
+        say!(
+            "there is no type {name:?}{hint}",
+            "não existe o tipo {name:?}{hint}",
+            "no existe el tipo {name:?}{hint}"
+        )
+    })
 }
 
 /// A lowercase word: an enum value, a record name.
@@ -173,8 +243,13 @@ pub(crate) fn record_names(ty: &Type) -> Vec<&str> {
 /// `path` names the value in the error (`verdict.findings[0].severity`).
 ///
 /// # Errors
-/// Returns `<path>: <reason>` for the first mismatch.
-pub fn check_value(ty: &Type, value: &Value, records: &Records, path: &str) -> Result<(), String> {
+/// Returns the first mismatch.
+pub fn check_value(
+    ty: &Type,
+    value: &Value,
+    records: &Records,
+    path: &str,
+) -> Result<(), Mismatch> {
     check_at(ty, value, records, path, 0)
 }
 
@@ -184,144 +259,229 @@ fn check_at(
     records: &Records,
     path: &str,
     depth: usize,
-) -> Result<(), String> {
-    if depth > MAX_VALUE_DEPTH {
-        return Err(format!(
-            "{path}: nested deeper than {MAX_VALUE_DEPTH} levels"
-        ));
-    }
-    let mismatch = || {
-        Err(format!(
-            "{path}: expected {}, got {}",
-            describe(ty),
-            json_kind(value)
-        ))
+) -> Result<(), Mismatch> {
+    let wrong = |path: &str, reason: String| {
+        Err(Mismatch {
+            path: path.to_string(),
+            reason,
+        })
     };
-    match ty {
-        Type::Json => Ok(()),
-        Type::Text | Type::File => match value {
-            Value::String(text) if matches!(ty, Type::File) && text.trim().is_empty() => {
-                Err(format!("{path}: a file path cannot be empty"))
+    if depth > MAX_VALUE_DEPTH {
+        return wrong(
+            path,
+            say!(
+                "nested deeper than {MAX_VALUE_DEPTH} levels",
+                "mais de {MAX_VALUE_DEPTH} níveis, um dentro do outro",
+                "más de {MAX_VALUE_DEPTH} niveles, uno dentro de otro"
+            ),
+        );
+    }
+    let fits = match ty {
+        Type::Json => true,
+        Type::Text => value.is_string(),
+        Type::File => {
+            if value.as_str().is_some_and(|text| text.trim().is_empty()) {
+                return wrong(
+                    path,
+                    say!(
+                        "the path of a file cannot be empty",
+                        "o caminho de um arquivo não pode ser vazio",
+                        "la ruta de un archivo no puede estar vacía"
+                    ),
+                );
             }
-            Value::String(_) => Ok(()),
-            _ => mismatch(),
-        },
-        Type::Int => {
-            if value.is_i64() || value.is_u64() {
-                Ok(())
-            } else {
-                mismatch()
-            }
+            value.is_string()
         }
-        Type::Float => {
-            if value.is_number() {
-                Ok(())
-            } else {
-                mismatch()
+        Type::Int => value.is_i64() || value.is_u64(),
+        Type::Float => value.is_number(),
+        Type::Bool => value.is_boolean(),
+        Type::Enum(values) => {
+            if let Some(text) = value.as_str()
+                && !values.iter().any(|known| known == text)
+            {
+                let known = values.join(", ");
+                return wrong(
+                    path,
+                    say!(
+                        "{text:?} is not one of {known}",
+                        "{text:?} não é um destes: {known}",
+                        "{text:?} no es uno de estos: {known}"
+                    ),
+                );
             }
+            value.is_string()
         }
-        Type::Bool => {
-            if value.is_boolean() {
-                Ok(())
-            } else {
-                mismatch()
-            }
-        }
-        Type::Enum(values) => match value {
-            Value::String(text) if values.iter().any(|v| v == text) => Ok(()),
-            Value::String(text) => Err(format!(
-                "{path}: {text:?} is not one of {}",
-                values.join(", ")
-            )),
-            _ => mismatch(),
-        },
         Type::List(item) => {
-            let Value::Array(items) = value else {
-                return mismatch();
-            };
-            for (index, entry) in items.iter().enumerate() {
+            for (index, entry) in value.as_array().into_iter().flatten().enumerate() {
                 check_at(item, entry, records, &format!("{path}[{index}]"), depth + 1)?;
             }
-            Ok(())
+            value.is_array()
         }
         Type::Record(name) => {
-            let Value::Object(object) = value else {
-                return mismatch();
-            };
-            let Some(fields) = records.fields(name) else {
-                return Err(format!("{path}: unknown record type {name:?}"));
-            };
-            for key in object.keys() {
-                if !fields.iter().any(|(field, _)| field == key) {
-                    let expected: Vec<&str> = fields.iter().map(|(f, _)| f.as_str()).collect();
-                    return Err(format!(
-                        "{path}: unknown field {key:?} (a {name} has {})",
-                        expected.join(", ")
-                    ));
+            let fields = records.fields(name).unwrap_or_default();
+            if let Some(object) = value.as_object() {
+                let names = || fields.iter().map(|(field, _)| field.as_str());
+                if let Some(key) = object.keys().find(|key| !names().any(|name| name == *key)) {
+                    let known = names().collect::<Vec<_>>().join(", ");
+                    return wrong(
+                        path,
+                        say!(
+                            "unknown field {key:?} (a {name} has {known})",
+                            "campo {key:?} desconhecido ({name} tem {known})",
+                            "campo {key:?} desconocido ({name} tiene {known})"
+                        ),
+                    );
                 }
-            }
-            for (field, slot) in fields {
-                let field_path = format!("{path}.{field}");
-                match object.get(field) {
-                    None if slot.optional => {}
-                    None => return Err(format!("{field_path}: missing (a {name} requires it)")),
-                    Some(Value::Null) => {
-                        return Err(format!(
-                            "{field_path}: null is not a value; leave an optional field out"
-                        ));
+                for (field, slot) in fields {
+                    let path = format!("{path}.{field}");
+                    match object.get(field) {
+                        None if slot.optional => {}
+                        None => {
+                            return wrong(
+                                &path,
+                                say!(
+                                    "missing (a {name} requires it)",
+                                    "faltou ({name} exige)",
+                                    "falta ({name} lo exige)"
+                                ),
+                            );
+                        }
+                        Some(Value::Null) if slot.optional => {
+                            return wrong(
+                                &path,
+                                say!(
+                                    "null is not a value; leave an optional field out",
+                                    "null não é um valor; deixe de fora um campo opcional",
+                                    "null no es un valor; deja fuera un campo opcional"
+                                ),
+                            );
+                        }
+                        Some(inner) => check_at(&slot.ty, inner, records, &path, depth + 1)?,
                     }
-                    Some(inner) => check_at(&slot.ty, inner, records, &field_path, depth + 1)?,
                 }
             }
-            Ok(())
+            value.is_object()
         }
+    };
+    if fits {
+        return Ok(());
     }
+    let (expected, got) = (describe(ty), json_kind(value));
+    wrong(
+        path,
+        say!(
+            "expected {expected}, got {got}",
+            "esperava {expected}, veio {got}",
+            "esperaba {expected}, llegó {got}"
+        ),
+    )
 }
 
 fn json_kind(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
-        Value::Bool(flag) => format!("bool {flag}"),
-        Value::Number(number) => format!("number {number}"),
-        Value::String(text) if text.chars().count() > 40 => "a string".to_string(),
-        Value::String(text) => format!("string {text:?}"),
-        Value::Array(_) => "a list".to_string(),
-        Value::Object(_) => "an object".to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => say!(
+            "the number {number}",
+            "o número {number}",
+            "el número {number}"
+        ),
+        Value::String(text) if text.chars().count() > 40 => say!("a text", "um texto", "un texto"),
+        Value::String(text) => say!("the text {text:?}", "o texto {text:?}", "el texto {text:?}"),
+        Value::Array(_) => say!("a list", "uma lista", "una lista"),
+        Value::Object(_) => say!("an object", "um objeto", "un objeto"),
     }
 }
 
-/// A type as a reader sees it: `one of approve | rework`, `list of finding`.
+/// A type as a reader sees it: `one of approve | rework`, `a list of finding objects`.
 #[must_use]
 pub fn describe(ty: &Type) -> String {
     match ty {
-        Type::Text => "text".to_string(),
-        Type::Int => "an integer".to_string(),
-        Type::Float => "a number".to_string(),
-        Type::Bool => "true or false".to_string(),
-        Type::File => "a file path".to_string(),
-        Type::Json => "any JSON value".to_string(),
-        Type::Enum(values) => format!("one of {}", values.join(" | ")),
+        Type::Text => say!("text", "texto", "texto"),
+        Type::Int => say!("a whole number", "número inteiro", "número entero"),
+        Type::Float => say!("a number", "número", "número"),
+        Type::Bool => say!("true or false", "true ou false", "true o false"),
+        Type::File => say!(
+            "the path of a file",
+            "caminho de um arquivo",
+            "ruta de un archivo"
+        ),
+        Type::Json => say!(
+            "any JSON value",
+            "qualquer valor JSON",
+            "cualquier valor JSON"
+        ),
+        Type::Enum(values) => {
+            let values = values.join(" | ");
+            say!(
+                "one of {values}",
+                "um destes: {values}",
+                "uno de estos: {values}"
+            )
+        }
         Type::List(item) => match item.as_ref() {
-            Type::Text => "a list of strings".to_string(),
-            Type::Int => "a list of integers".to_string(),
-            Type::Float => "a list of numbers".to_string(),
-            Type::Bool => "a list of booleans".to_string(),
-            Type::File => "a list of file paths".to_string(),
-            Type::Json => "a list of JSON values".to_string(),
-            Type::Record(name) => format!("a list of {name} objects"),
-            Type::Enum(_) | Type::List(_) => format!("a list; each item is {}", describe(item)),
+            Type::Text => say!("a list of texts", "lista de textos", "lista de textos"),
+            Type::Int => say!(
+                "a list of whole numbers",
+                "lista de números inteiros",
+                "lista de números enteros"
+            ),
+            Type::Float => say!("a list of numbers", "lista de números", "lista de números"),
+            Type::File => say!(
+                "a list of paths of files",
+                "lista de caminhos de arquivos",
+                "lista de rutas de archivos"
+            ),
+            Type::Json => say!(
+                "a list of JSON values",
+                "lista de valores JSON",
+                "lista de valores JSON"
+            ),
+            Type::Record(name) => say!(
+                "a list of {name} objects",
+                "lista de objetos {name}",
+                "lista de objetos {name}"
+            ),
+            Type::Bool | Type::Enum(_) | Type::List(_) => {
+                let item = describe(item);
+                say!(
+                    "a list; each item is {item}",
+                    "lista; cada item é {item}",
+                    "lista; cada elemento es {item}"
+                )
+            }
         },
-        Type::Record(name) => format!("a {name}"),
+        Type::Record(name) => say!("a {name} object", "um objeto {name}", "un objeto {name}"),
     }
 }
 
-/// A record's shape, one field per line, for a prompt's Outputs section.
+/// `url: text. The address of the page (optional: leave it out when there is none)`, for a prompt.
+#[must_use]
+pub fn describe_slot(name: &str, slot: &Slot) -> String {
+    let mut text = format!("`{name}`: {}", describe(&slot.ty));
+    if let Some(description) = &slot.description {
+        let _ = write!(text, ". {description}");
+    }
+    if slot.optional {
+        text.push_str(&say!(
+            " (optional: leave it out when there is none)",
+            " (opcional: deixe de fora quando não houver)",
+            " (opcional: déjalo fuera cuando no haya)"
+        ));
+    }
+    text
+}
+
+/// A record's shape, one field per line, for a prompt.
 #[must_use]
 pub fn describe_record(name: &str, records: &Records) -> String {
-    let mut out = format!("A {name} is an object with these fields:\n");
+    let mut out = say!(
+        "A {name} object has these fields:\n",
+        "Um objeto {name} tem estes campos:\n",
+        "Un objeto {name} tiene estos campos:\n"
+    );
     for (field, slot) in records.fields(name).unwrap_or_default() {
-        let optional = if slot.optional { " (optional)" } else { "" };
-        let _ = writeln!(out, "  - `{field}`: {}{optional}", describe(&slot.ty));
+        let _ = writeln!(out, "  - {}", describe_slot(field, slot));
     }
     out
 }
@@ -360,6 +520,7 @@ mod tests {
             Slot {
                 ty: Type::List(Box::new(Type::Enum(vec!["a".into(), "b-c".into()]))),
                 optional: true,
+                description: None,
             }
         );
         assert_eq!(
@@ -370,7 +531,8 @@ mod tests {
             ("enum(a, a)", "appears twice"),
             ("enum(A)", "lowercase words"),
             ("list[text?]", "cannot be optional"),
-            ("Text", "is not a type"),
+            ("Text", "\"Text\" is not a type (did you mean \"text\"?)"),
+            ("", "\"\" is not a type; use"),
         ] {
             let error = parse_slot(bad).unwrap_err();
             assert!(error.contains(reason), "{bad}: {error}");
@@ -402,18 +564,18 @@ mod tests {
             ),
             (
                 json!({"decision": 3, "findings": []}),
-                "verdict.decision: expected one of approve | rework, got number 3",
+                "verdict.decision: expected one of approve | rework, got the number 3",
             ),
         ];
         for (value, expected) in cases {
             assert_eq!(
-                check_value(&ty, &value, &records, "verdict"),
+                check_value(&ty, &value, &records, "verdict").map_err(|e| e.to_string()),
                 Err(expected.to_string())
             );
         }
         assert_eq!(
-            check_value(&Type::Int, &json!(1.5), &records, "max_loc"),
-            Err("max_loc: expected an integer, got number 1.5".to_string())
+            check_value(&Type::Int, &json!(1.5), &records, "max_loc").map_err(|e| e.to_string()),
+            Err("max_loc: expected a whole number, got the number 1.5".to_string())
         );
     }
 }

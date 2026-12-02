@@ -3,6 +3,8 @@
 use serde_json::{Map, Value};
 
 use crate::machine::{Machine, Output};
+use crate::say;
+use crate::suggest::{did_you_mean, listed};
 use crate::types::{Records, Slot, check_value, record_names};
 
 /// The outputs of a step and the records their types use.
@@ -47,6 +49,12 @@ impl Contract {
             .map(|(_, slot)| slot)
     }
 
+    /// Takes out the optional outputs that came as `null`: the same as not delivering them.
+    pub fn drop_empty(&self, values: &mut Map<String, Value>) {
+        values
+            .retain(|port, value| !value.is_null() || self.slot(port).is_none_or(|s| !s.optional));
+    }
+
     /// Check each named value against its port. Unknown ports and wrong
     /// values are all reported; nothing is partial.
     ///
@@ -57,25 +65,17 @@ impl Contract {
         for (port, value) in values {
             match self.slot(port) {
                 None => {
-                    let known: Vec<&str> =
-                        self.outputs.iter().map(|(name, _)| name.as_str()).collect();
-                    problems.push(format!(
-                        "{port}: not an output of this state (it has: {})",
-                        if known.is_empty() {
-                            "none".to_string()
-                        } else {
-                            known.join(", ")
-                        }
-                    ));
-                }
-                Some(_) if value.is_null() => {
-                    problems.push(format!(
-                        "{port}: null is not a value; leave an optional output out"
+                    let names = || self.outputs.iter().map(|(name, _)| name.as_str());
+                    let (hint, known) = (did_you_mean(port, names()), listed(names()));
+                    problems.push(say!(
+                        "{port}: not an output of this step{hint}; it has: {known}",
+                        "{port}: não é uma saída desta etapa{hint}; ela tem: {known}",
+                        "{port}: no es una salida de este paso{hint}; tiene: {known}"
                     ));
                 }
                 Some(slot) => {
                     if let Err(error) = check_value(&slot.ty, value, &self.records, port) {
-                        problems.push(error);
+                        problems.push(error.to_string());
                     }
                 }
             }
@@ -135,10 +135,14 @@ mod tests {
             )),
             Err(vec![
                 "verdict.decision: \"ship\" is not one of approve, rework".to_string(),
-                "notes: not an output of this state (it has: verdict, note)".to_string(),
-                "note: null is not a value; leave an optional output out".to_string(),
+                "notes: not an output of this step (did you mean \"note\"?); it has: verdict, note"
+                    .to_string(),
+                "note: expected text, got null".to_string(),
             ])
         );
+        let mut given = values(json!({"verdict": null, "note": null}));
+        contract.drop_empty(&mut given);
+        assert_eq!(given, values(json!({"verdict": null})));
         assert_eq!(contract.missing(&values(json!({"note": "n"}))), ["verdict"]);
         assert!(contract.missing(&values(json!({"verdict": {}}))).is_empty());
     }
