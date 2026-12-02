@@ -1,0 +1,19 @@
+[[rule]]
+id = "correctness"
+check = "Is there a concrete input or state in which the new code gives a wrong result or breaks?"
+default = "blocker"
+
+[[rule]]
+id = "security"
+check = "Does the change expose data, a secret or a permission that was protected before?"
+default = "blocker"
+
+[[rule]]
+id = "test"
+check = "Was a new or fixed behaviour left without a test that would fail without it?"
+default = "minor"
+
+[[rule]]
+id = "leftover"
+check = "Is there code left that is dead, repeated or bigger than the problem?"
+default = "nit"

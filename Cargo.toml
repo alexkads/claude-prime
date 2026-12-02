@@ -1,8 +1,8 @@
 [package]
-name = "prime-fluxo"
-version = "0.3.0"
+name = "prime-flow"
+version = "0.5.0"
 edition = "2024"
-description = "Executor dos fluxos do mod prime: decide o próximo passo, o mod executa"
+description = "Runs the flows of the prime mod: it decides the next step, the mod carries it out"
 license = "MIT"
 publish = false
 

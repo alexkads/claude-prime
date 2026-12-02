@@ -1,0 +1,43 @@
+format = 1
+name = "review-changes"
+version = 1
+description = "Reviews the Git changes in parts, verifies each finding and delivers a report"
+
+[params]
+base = { type = "text", default = "HEAD", description = "What to compare with: HEAD, main, a commit" }
+
+[run]
+budget = "30m"
+max_parallel = 4
+max_children = 10
+
+[types.finding]
+file = "text"
+line = "int"
+severity = "enum(blocker, major, minor, nit)"
+problem = "text"
+how_it_fails = "text"
+
+[states.list]
+entry = true
+kind = "python"
+run = "nodes/list.py:split"
+outputs = { parts = "list[text]" }
+failure_policy = "fail_fast"
+next = "review"
+
+[states.review]
+agent = { prompt = "prompts/review.md", rubric = "rubrics/review.toml", model = "sonnet", name = "review" }
+inputs = { part = "list.parts" }
+outputs = { findings = "list[finding]" }
+foreach = { over = "part", max = 6 }
+retries = 1
+budget = "10m"
+next = "verify"
+
+[states.verify]
+agent = { prompt = "prompts/verify.md", model = "sonnet", name = "verify" }
+inputs = { findings = "review.findings" }
+outputs = { report = "text" }
+retries = 1
+budget = "10m"

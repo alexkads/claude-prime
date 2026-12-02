@@ -1,9 +1,9 @@
-"""Cliente do REPL. Lê um pedido em JSON no stdin e escreve a resposta em JSON no stdout.
+"""REPL client. Reads a JSON request from stdin and writes the JSON response to stdout.
 
-  repl.py executar   {"sessao", "agente", "codigo", "limite", "pai", "pasta"}
-  repl.py aguardar   {"sessao", "limite"}   espera um bash() terminar sem o modelo ver
-  repl.py colher     {"sessao"}   entrega os avisos prontos e os apaga
-  repl.py encerrar   {"sessao"}   fecha todos os REPLs da sessão
+  repl.py run       {"session", "agent", "code", "timeout", "parent", "cwd"}
+  repl.py wait      {"session", "timeout"}   waits for a bash() to end without the model seeing it
+  repl.py collect   {"session"}   hands over the ready notices and deletes them
+  repl.py shutdown  {"session"}   closes every REPL of the session
 """
 import fcntl
 import glob
@@ -18,169 +18,169 @@ import sys
 import tempfile
 import time
 
-AQUI = os.path.dirname(os.path.abspath(__file__))
-FOLGA = 5  # segundos além do limite antes de concluir que o kernel travou
-OCIOSO_SUBAGENTE = 900
+HERE = os.path.dirname(os.path.abspath(__file__))
+GRACE = 5  # seconds past the timeout before deciding that the kernel is stuck
+SUBAGENT_IDLE = 900
 
 
-def curto(texto):
-    return hashlib.sha256(texto.encode()).hexdigest()[:12]
+def short(text):
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
 def base():
-    """Pasta só deste usuário: quem alcança o socket executa código como ele."""
-    pasta = os.path.join(tempfile.gettempdir(), "prime-%d" % os.getuid())
-    os.makedirs(pasta, mode=0o700, exist_ok=True)
-    dados = os.lstat(pasta)
-    if os.path.islink(pasta) or dados.st_uid != os.getuid() or dados.st_mode & 0o077:
-        raise RuntimeError("%s não é uma pasta privada deste usuário" % pasta)
-    return pasta
+    """A folder only for this user: whoever reaches the socket runs code as them."""
+    folder = os.path.join(tempfile.gettempdir(), "prime-%d" % os.getuid())
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    info = os.lstat(folder)
+    if os.path.islink(folder) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError("%s is not a private folder of this user" % folder)
+    return folder
 
 
-def conectar(caminho):
-    conexao = socket.socket(socket.AF_UNIX)
+def connect(path):
+    connection = socket.socket(socket.AF_UNIX)
     try:
-        conexao.connect(caminho)
-        return conexao
+        connection.connect(path)
+        return connection
     except (FileNotFoundError, ConnectionRefusedError):
-        conexao.close()
+        connection.close()
         return None
 
 
-def abrir(raiz, pedido):
-    """Conecta ao kernel, criando se preciso. Devolve (conexão, é_novo)."""
-    caminho = raiz + ".sock"
-    with open(raiz + ".trava", "w") as trava:
-        fcntl.flock(trava, fcntl.LOCK_EX)
-        conexao = conectar(caminho)
-        if conexao:
-            return conexao, False
-        if os.path.exists(caminho):
-            os.unlink(caminho)
-        os.makedirs(raiz, mode=0o700, exist_ok=True)
-        registro = os.path.join(raiz, "kernel.log")
-        ocioso = OCIOSO_SUBAGENTE if pedido.get("agente") else 0
-        with open(registro, "wb") as log:
-            processo = subprocess.Popen(
-                [sys.executable, os.path.join(AQUI, "kernel.py"), caminho, raiz,
-                 str(pedido["pai"]), str(ocioso)],
+def open_kernel(root, request):
+    """Connects to the kernel, creating it if needed. Returns (connection, is_new)."""
+    path = root + ".sock"
+    with open(root + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        connection = connect(path)
+        if connection:
+            return connection, False
+        if os.path.exists(path):
+            os.unlink(path)
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        log_path = os.path.join(root, "kernel.log")
+        idle = SUBAGENT_IDLE if request.get("agent") else 0
+        with open(log_path, "wb") as log:
+            process = subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "kernel.py"), path, root,
+                 str(request["parent"]), str(idle)],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                cwd=pedido["pasta"], start_new_session=True, close_fds=True,
+                cwd=request["cwd"], start_new_session=True, close_fds=True,
             )
-        prazo = time.monotonic() + 15
-        while time.monotonic() < prazo and processo.poll() is None:
-            conexao = conectar(caminho)
-            if conexao:
-                return conexao, True
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and process.poll() is None:
+            connection = connect(path)
+            if connection:
+                return connection, True
             time.sleep(0.02)
-        with open(registro, errors="replace") as f:
-            raise RuntimeError("O REPL não iniciou: " + f.read()[-2000:])
+        with open(log_path, errors="replace") as f:
+            raise RuntimeError("The REPL did not start: " + f.read()[-2000:])
 
 
-def matar(raiz):
+def kill(root):
     try:
-        with open(raiz + ".pid") as f:
+        with open(root + ".pid") as f:
             pid = int(f.read())
     except (FileNotFoundError, ValueError):
         pid = None
-    # Só mata se o socket ainda responde: um pid velho pode já ser de outro programa.
-    conexao = conectar(raiz + ".sock") if pid else None
-    if conexao:
-        conexao.close()
-        for sinal in (signal.SIGTERM, signal.SIGKILL):
+    # Kills only if the socket still answers: an old pid may already belong to another program.
+    connection = connect(root + ".sock") if pid else None
+    if connection:
+        connection.close()
+        for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
-                os.kill(pid, sinal)
+                os.kill(pid, sig)
                 for _ in range(40):
                     time.sleep(0.05)
                     os.kill(pid, 0)
             except ProcessLookupError:
                 break
-    for fim in (".sock", ".pid", ".trava"):
+    for end in (".sock", ".pid", ".lock"):
         try:
-            os.unlink(raiz + fim)
+            os.unlink(root + end)
         except FileNotFoundError:
             pass
 
 
-def raiz_de(pedido):
-    return os.path.join(base(), "%s-%s" % (curto(pedido["sessao"]), curto(pedido.get("agente") or "")))
+def root_of(request):
+    return os.path.join(base(), "%s-%s" % (short(request["session"]), short(request.get("agent") or "")))
 
 
-def kernel_vivo(raiz):
+def kernel_alive(root):
     try:
-        with open(raiz + ".pid") as f:
+        with open(root + ".pid") as f:
             os.kill(int(f.read()), 0)
         return True
     except (FileNotFoundError, ValueError, ProcessLookupError):
         return False
 
 
-def aguardar(pedido):
-    raiz = raiz_de(pedido)
-    prazo = time.monotonic() + pedido["limite"]
-    while time.monotonic() < prazo:
-        esperando = glob.glob(os.path.join(raiz, "aviso-*.espera"))
-        if glob.glob(os.path.join(raiz, "aviso-*.json")):
-            return {"estado": "pronto"}
-        if not esperando or not kernel_vivo(raiz):
-            return {"estado": "nada"}
+def wait(request):
+    root = root_of(request)
+    deadline = time.monotonic() + request["timeout"]
+    while time.monotonic() < deadline:
+        waiting = glob.glob(os.path.join(root, "notice-*.waiting"))
+        if glob.glob(os.path.join(root, "notice-*.json")):
+            return {"state": "ready"}
+        if not waiting or not kernel_alive(root):
+            return {"state": "nothing"}
         time.sleep(0.5)
-    return {"estado": "rodando"}
+    return {"state": "running"}
 
 
-def colher(pedido):
-    avisos = []
-    for arquivo in sorted(glob.glob(os.path.join(raiz_de(pedido), "aviso-*.json")), key=os.path.getmtime):
+def collect(request):
+    notices = []
+    for file in sorted(glob.glob(os.path.join(root_of(request), "notice-*.json")), key=os.path.getmtime):
         try:
-            with open(arquivo, encoding="utf-8") as f:
-                avisos.append(json.load(f))
-            os.unlink(arquivo)
+            with open(file, encoding="utf-8") as f:
+                notices.append(json.load(f))
+            os.unlink(file)
         except FileNotFoundError:
-            pass  # o código viu o resultado neste instante
-    return {"avisos": avisos}
+            pass  # the code saw the result at this very moment
+    return {"notices": notices}
 
 
-def executar(pedido):
-    raiz = raiz_de(pedido)
-    conexao, novo = abrir(raiz, pedido)
-    limite = pedido["limite"]
-    with conexao:
-        conexao.sendall((json.dumps({"codigo": pedido["codigo"], "limite": limite}) + "\n").encode())
-        linhas = conexao.makefile("r", encoding="utf-8")
-        linhas.readline()  # a vez desta célula chegou: só agora o prazo começa
-        conexao.settimeout(limite + FOLGA)
+def run(request):
+    root = root_of(request)
+    connection, new = open_kernel(root, request)
+    timeout = request["timeout"]
+    with connection:
+        connection.sendall((json.dumps({"code": request["code"], "timeout": timeout}) + "\n").encode())
+        lines = connection.makefile("r", encoding="utf-8")
+        lines.readline()  # the turn of this cell has come: only now does the clock start
+        connection.settimeout(timeout + GRACE)
         try:
-            linha = linhas.readline()
+            line = lines.readline()
         except socket.timeout:
-            matar(raiz)
-            return {"saida": "", "erro": "A célula passou de %g s e não aceitou a interrupção. "
-                    "O REPL foi reiniciado e as variáveis se perderam." % limite, "novo": novo}
-    if not linha:
-        matar(raiz)
-        return {"saida": "", "erro": "O REPL morreu durante a célula e as variáveis se perderam. "
-                "A próxima chamada abre outro.", "novo": novo}
-    return dict(json.loads(linha), novo=novo)
+            kill(root)
+            return {"output": "", "error": "The cell ran past %g s and did not accept the interrupt. "
+                    "The REPL was restarted and the variables are lost." % timeout, "new": new}
+    if not line:
+        kill(root)
+        return {"output": "", "error": "The REPL died during the cell and the variables are lost. "
+                "The next call opens another one.", "new": new}
+    return dict(json.loads(line), new=new)
 
 
-def encerrar(pedido):
-    prefixo = os.path.join(base(), curto(pedido["sessao"]) + "-")
-    raizes = {c[:-5] for c in glob.glob(prefixo + "*.sock")}
-    for raiz in raizes:
-        matar(raiz)
-    for resto in glob.glob(prefixo + "*"):
-        shutil.rmtree(resto, ignore_errors=True) if os.path.isdir(resto) else os.unlink(resto)
-    return {"encerrados": len(raizes)}
+def shutdown(request):
+    prefix = os.path.join(base(), short(request["session"]) + "-")
+    roots = {c[:-5] for c in glob.glob(prefix + "*.sock")}
+    for root in roots:
+        kill(root)
+    for leftover in glob.glob(prefix + "*"):
+        shutil.rmtree(leftover, ignore_errors=True) if os.path.isdir(leftover) else os.unlink(leftover)
+    return {"closed": len(roots)}
 
 
 def main():
-    # Interrompido pelo Claude Code: sair fecha a conexão, e o kernel interrompe a célula.
+    # Interrupted by Claude Code: exiting closes the connection, and the kernel interrupts the cell.
     signal.signal(signal.SIGTERM, lambda *_: os._exit(143))
-    acao = {"executar": executar, "aguardar": aguardar, "colher": colher, "encerrar": encerrar}[sys.argv[1]]
+    action = {"run": run, "wait": wait, "collect": collect, "shutdown": shutdown}[sys.argv[1]]
     try:
-        resposta = acao(json.load(sys.stdin))
-    except (OSError, RuntimeError) as erro:
-        resposta = {"saida": "", "erro": str(erro)}
-    json.dump(resposta, sys.stdout, ensure_ascii=False)
+        response = action(json.load(sys.stdin))
+    except (OSError, RuntimeError) as error:
+        response = {"output": "", "error": str(error)}
+    json.dump(response, sys.stdout, ensure_ascii=False)
 
 
 if __name__ == "__main__":

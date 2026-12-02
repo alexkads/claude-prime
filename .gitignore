@@ -2,6 +2,6 @@ __pycache__/
 *.pyc
 .DS_Store
 
-# Tipos que o Claude Code gera ao carregar o mod
+# Types Claude Code generates when it loads the mod
 .claude-plugin/types/
 target/

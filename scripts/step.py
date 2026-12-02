@@ -1,0 +1,70 @@
+"""Runs the function of a Python step in its own process, with a time limit."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import traceback
+from pathlib import Path
+
+
+def function(request):
+    """In the step process: what the function prints goes to stderr, and only the result to stdout."""
+    output = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)
+    file = Path(request["file"])
+    sys.path[0:1] = [str(file.parent), request["cwd"]]
+    try:
+        result = {"values": getattr(__import__(file.stem), request["function"])(request["inputs"])}
+        text = json.dumps(result, allow_nan=False)
+    except Exception as error:
+        traceback.print_exc()
+        text = json.dumps({"error": f"{type(error).__name__}: {error}"})
+    output.write(text)
+    output.close()
+
+
+def main():
+    text = sys.stdin.read()
+    request = json.loads(text)
+    if sys.argv[1:] == ["function"]:
+        function(request)
+        return
+    # Files, not pipes: a process the function left behind would keep the pipe open.
+    with tempfile.TemporaryFile("w+") as output, tempfile.TemporaryFile("w+", errors="replace") as errors:
+        process = subprocess.Popen(
+            [sys.executable, "-B", __file__, "function"],
+            stdin=subprocess.PIPE,
+            stdout=output,
+            stderr=errors,
+            cwd=request["cwd"],
+            text=True,
+            start_new_session=True,
+        )
+        Path(request["pid"]).write_text(str(process.pid))
+        try:
+            process.communicate(text, timeout=request["timeout"])
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            process.wait()
+            Path(request["pid"]).unlink(missing_ok=True)
+        output.seek(0)
+        errors.seek(0)
+        result = output.read()
+        if timed_out:
+            result = json.dumps({"error": f"ran past {request['timeout']:g} s", "timed_out": True})
+        elif not result:
+            result = json.dumps({"error": f"exited with {process.returncode}: {errors.read()[-1500:]}"})
+        print(result)
+
+
+if __name__ == "__main__":
+    main()

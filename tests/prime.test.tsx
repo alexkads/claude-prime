@@ -2,25 +2,25 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { lerPedido } from '../hooks/regras'
+import { parseRequest } from '../hooks/rules'
 
-type Chamada = { script: string; pedido: Record<string, unknown> }
+type Call = { script: string; request: Record<string, unknown> }
 
-const USUARIO = { kind: 'sdk' } as const
-const TELA = { isFullscreen: false, columns: 100 }
+const USER = { kind: 'sdk' } as const
+const SCREEN = { isFullscreen: false, columns: 100 }
 
-/** O motor por baixo do mod: `responder` faz o papel dos scripts Python. */
-function motor(on: On, responder: (c: Chamada) => unknown) {
-  const enviados: string[] = []
-  const chamadas: Chamada[] = []
-  const relogio = mock.clock(on)
+/** The engine beneath the mod: `respond` plays the Python scripts. */
+function engine(on: On, respond: (c: Call) => unknown) {
+  const sent: string[] = []
+  const calls: Call[] = []
+  const clock = mock.clock(on)
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__prime__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   on('session.id', () => ({ value: 's1' }))
-  on('session.cwd', () => ({ value: '/projeto' }))
+  on('session.cwd', () => ({ value: '/project' }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '42' } }))
   on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -29,21 +29,21 @@ function motor(on: On, responder: (c: Chamada) => unknown) {
   })
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('prompt.submit', (_, e) => {
-    enviados.push(e.text)
+    sent.push(e.text)
 
     return { text: e.text }
   })
   on('process.run', (_, e) => {
-    const chamada = {
+    const call = {
       script: e.argv.slice(1).join(' ').replace(/^.*\/scripts\//, ''),
-      pedido: JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown>,
+      request: JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown>,
     }
-    chamadas.push(chamada)
+    calls.push(call)
 
     return {
       value: {
         exitCode: 0,
-        stdout: JSON.stringify(responder(chamada)),
+        stdout: JSON.stringify(respond(call)),
         stderr: '',
         isStdoutTruncated: false,
         isStderrTruncated: false,
@@ -51,22 +51,22 @@ function motor(on: On, responder: (c: Chamada) => unknown) {
     }
   })
 
-  return { enviados, chamadas, relogio }
+  return { sent, calls, clock }
 }
 
-const comando = ($: Engine, command: string, args: string) =>
-  $.command.run({ command, args, origin: USUARIO, presentation: TELA })
+const command = ($: Engine, command: string, args: string) =>
+  $.command.run({ command, args, origin: USER, presentation: SCREEN })
 
-let turno = 0
+let turn = 0
 
-async function fimDoTurno($: Engine, relogio: { settle: () => Promise<void> }, reason: 'answer' | 'aborted' = 'answer', respostas = 1) {
-  await relogio.settle()
-  turno += 1
-  await $.turn.start({ turnId: `t${turno}`, text: '' })
+async function endTurn($: Engine, clock: { settle: () => Promise<void> }, reason: 'answer' | 'aborted' = 'answer', responses = 1) {
+  await clock.settle()
+  turn += 1
+  await $.turn.start({ turnId: `t${turn}`, text: '' })
 
-  for (let index = 0; index < respostas; index += 1) {
-    for await (const _ of $.turn.step({ turnId: `t${turno}`, index, model: 'm', messageCount: 1 })) {
-      // só consome
+  for (let index = 0; index < responses; index += 1) {
+    for await (const _ of $.turn.step({ turnId: `t${turn}`, index, model: 'm', messageCount: 1 })) {
+      // just consumes it
     }
   }
 
@@ -74,7 +74,7 @@ async function fimDoTurno($: Engine, relogio: { settle: () => Promise<void> }, r
     answer: 'ok',
     durationMs: 1,
     isAborted: reason === 'aborted',
-    turnId: `t${turno}`,
+    turnId: `t${turn}`,
     reason,
     usage: {
       input_tokens: 10,
@@ -84,170 +84,170 @@ async function fimDoTurno($: Engine, relogio: { settle: () => Promise<void> }, r
       model: 'm',
     },
   })
-  await relogio.settle()
+  await clock.settle()
 }
 
-const reprova = (marca: string) => ({ repetido: false, passou: false, codigo: 1, saida: 'teste X falhou', marca })
-const aprova = { repetido: false, passou: true, codigo: 0, saida: '', marca: 'm' }
+const fails = (fingerprint: string) => ({ skipped: false, passed: false, code: 1, output: 'test X failed', fingerprint })
+const passes = { skipped: false, passed: true, code: 0, output: '', fingerprint: 'm' }
 
-test('lê as opções do /autonomo', () => {
-  expect(lerPedido('--rodadas 5 --minutos 10 corrija o --flag')).toEqual({
-    tarefa: 'corrija o --flag',
-    limites: { rodadas: 5, turnos: 12, minutos: 10, tokens: 80_000 },
+test('reads the options of /autonomous', () => {
+  expect(parseRequest('--rounds 5 --minutes 10 fix the --flag')).toEqual({
+    task: 'fix the --flag',
+    limits: { rounds: 5, turns: 12, minutes: 10, tokens: 80_000 },
   })
-  expect(lerPedido('--rodadas zero')).toHaveProperty('erro')
-  expect(lerPedido('--voltas 3')).toHaveProperty('erro')
+  expect(parseRequest('--rounds zero')).toHaveProperty('error')
+  expect(parseRequest('--laps 3')).toHaveProperty('error')
 })
 
-test('a ferramenta python devolve a saída e o erro', async ($, on) => {
-  const { chamadas } = motor(on, c =>
-    c.pedido.codigo === '1/0'
-      ? { saida: '', erro: 'ZeroDivisionError', novo: false }
-      : { saida: '42\n', erro: null, novo: false },
+test('the python tool returns the output and the error', async ($, on) => {
+  const { calls } = engine(on, c =>
+    c.request.code === '1/0'
+      ? { output: '', error: 'ZeroDivisionError', new: false }
+      : { output: '42\n', error: null, new: false },
   )
-  const certo = await $.tool.call({ tool: 'mcp__prime__python', codigo: '41+1' })
-  expect(JSON.stringify(certo)).toContain('42')
-  expect(chamadas[0]?.pedido).toEqual({
-    codigo: '41+1',
-    limite: 120,
-    agente: '',
-    sessao: 's1',
-    pasta: '/projeto',
-    pai: 42,
+  const right = await $.tool.call({ tool: 'mcp__prime__python', code: '41+1' })
+  expect(JSON.stringify(right)).toContain('42')
+  expect(calls[0]?.request).toEqual({
+    code: '41+1',
+    timeout: 120,
+    agent: '',
+    session: 's1',
+    cwd: '/project',
+    parent: 42,
   })
-  const errado = await $.tool.call({ tool: 'mcp__prime__python', codigo: '1/0' })
-  expect(JSON.stringify(errado)).toContain('ZeroDivisionError')
+  const wrong = await $.tool.call({ tool: 'mcp__prime__python', code: '1/0' })
+  expect(JSON.stringify(wrong)).toContain('ZeroDivisionError')
 })
 
-test('portão que falha continua o trabalho, e o que passa encerra', async ($, on) => {
-  let passa = false
-  const { enviados, relogio } = motor(on, () => (passa ? aprova : reprova('m1')))
-  await comando($, 'portao', 'cargo xtask dev')
-  await comando($, 'autonomo', 'corrija o teste X')
-  await fimDoTurno($, relogio)
-  expect(enviados).toHaveLength(2)
-  expect(enviados[0]).toContain('corrija o teste X')
-  expect(enviados[1]).toContain('teste X falhou')
-  passa = true
-  await fimDoTurno($, relogio)
-  await fimDoTurno($, relogio)
-  expect(enviados).toHaveLength(2)
-  expect((await comando($, 'prime', '')).text).toContain('todos os portões passaram')
+test('a failing gate continues the work, and a passing one ends it', async ($, on) => {
+  let passing = false
+  const { sent, clock } = engine(on, () => (passing ? passes : fails('m1')))
+  await command($, 'gate', 'cargo xtask dev')
+  await command($, 'autonomous', 'fix test X')
+  await endTurn($, clock)
+  expect(sent).toHaveLength(2)
+  expect(sent[0]).toContain('fix test X')
+  expect(sent[1]).toContain('test X failed')
+  passing = true
+  await endTurn($, clock)
+  await endTurn($, clock)
+  expect(sent).toHaveLength(2)
+  expect((await command($, 'prime', '')).text).toContain('every gate passed')
 })
 
-test('para no limite de rodadas e pede só o resumo', async ($, on) => {
-  const { enviados, relogio } = motor(on, () => reprova('m1'))
-  await comando($, 'portao', 'false')
-  await comando($, 'autonomo', '--rodadas 1 faça')
+test('stops at the round limit and asks only for the summary', async ($, on) => {
+  const { sent, clock } = engine(on, () => fails('m1'))
+  await command($, 'gate', 'false')
+  await command($, 'autonomous', '--rounds 1 go')
 
   for (let i = 0; i < 4; i += 1) {
-    await fimDoTurno($, relogio)
+    await endTurn($, clock)
   }
 
-  expect(enviados).toHaveLength(3)
-  expect(enviados[2]).toContain('Não comece trabalho novo')
+  expect(sent).toHaveLength(3)
+  expect(sent[2]).toContain('Do not start new work')
 })
 
-test('conta as respostas do modelo e os tokens, menos a leitura do cache', async ($, on) => {
-  const { enviados, relogio } = motor(on, () => reprova('m1'))
-  await comando($, 'portao', 'false')
-  await comando($, 'autonomo', '--turnos 5 faça')
-  await fimDoTurno($, relogio, 'answer', 3)
-  expect((await comando($, 'prime', '')).text).toContain('3 de 5 turnos, 500 de 80000 tokens')
-  await fimDoTurno($, relogio, 'answer', 2)
-  expect(enviados).toHaveLength(3)
-  expect(enviados[2]).toContain('5 turnos do modelo usados')
+test('counts the model responses and the tokens, except cache reads', async ($, on) => {
+  const { sent, clock } = engine(on, () => fails('m1'))
+  await command($, 'gate', 'false')
+  await command($, 'autonomous', '--turns 5 go')
+  await endTurn($, clock, 'answer', 3)
+  expect((await command($, 'prime', '')).text).toContain('3 of 5 turns, 500 of 80000 tokens')
+  await endTurn($, clock, 'answer', 2)
+  expect(sent).toHaveLength(3)
+  expect(sent[2]).toContain('5 model turns used')
 })
 
-test('avisa quando um bash() termina, só com a conversa parada', async ($, on) => {
-  const aviso = { comando: 'make', codigo: 2, segundos: 9, saida: 'quebrou', arquivo: '/tmp/p.log' }
-  const { enviados, chamadas, relogio } = motor(on, c => {
-    if (c.script === 'repl.py aguardar') {
-      return { estado: 'pronto' }
+test('tells when a bash() ends, only with the conversation idle', async ($, on) => {
+  const notice = { command: 'make', code: 2, seconds: 9, output: 'broke', file: '/tmp/p.log' }
+  const { sent, calls, clock } = engine(on, c => {
+    if (c.script === 'repl.py wait') {
+      return { state: 'ready' }
     }
 
-    return c.script === 'repl.py colher' ? { avisos: [aviso] } : { saida: '', erro: null, pendentes: c.pedido.codigo === 'b' ? 1 : 0 }
+    return c.script === 'repl.py collect' ? { notices: [notice] } : { output: '', error: null, pending: c.request.code === 'b' ? 1 : 0 }
   })
-  await $.tool.call({ tool: 'mcp__prime__python', codigo: 'a' })
-  await fimDoTurno($, relogio)
-  expect(chamadas).toHaveLength(1)
-  await $.tool.call({ tool: 'mcp__prime__python', codigo: 'b' })
-  expect(enviados).toHaveLength(0)
-  await fimDoTurno($, relogio)
-  expect(enviados).toHaveLength(1)
-  expect(enviados[0]).toContain('`make` saiu com 2')
-  expect(enviados[0]).toContain('quebrou')
+  await $.tool.call({ tool: 'mcp__prime__python', code: 'a' })
+  await endTurn($, clock)
+  expect(calls).toHaveLength(1)
+  await $.tool.call({ tool: 'mcp__prime__python', code: 'b' })
+  expect(sent).toHaveLength(0)
+  await endTurn($, clock)
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toContain('`make` exited with 2')
+  expect(sent[0]).toContain('broke')
 })
 
-test('sem mudança nos arquivos, a tentativa conta até esgotar o portão', async ($, on) => {
-  const { enviados, chamadas, relogio } = motor(on, c =>
-    c.pedido.anterior === 'm1' ? { repetido: true, marca: 'm1' } : reprova('m1'),
+test('with no change in the files, the attempt counts until the gate runs out', async ($, on) => {
+  const { sent, calls, clock } = engine(on, c =>
+    c.request.previous === 'm1' ? { skipped: true, fingerprint: 'm1' } : fails('m1'),
   )
-  await comando($, 'portao', 'false')
-  await comando($, 'autonomo', '--rodadas 50 --turnos 50 faça')
+  await command($, 'gate', 'false')
+  await command($, 'autonomous', '--rounds 50 --turns 50 go')
 
   for (let i = 0; i < 6; i += 1) {
-    await fimDoTurno($, relogio)
+    await endTurn($, clock)
   }
 
-  expect(chamadas).toHaveLength(4)
-  expect(enviados).toHaveLength(5)
-  expect(enviados[4]).toContain('falhou 4 vezes')
+  expect(calls).toHaveLength(4)
+  expect(sent).toHaveLength(5)
+  expect(sent[4]).toContain('failed 4 times')
 })
 
-test('Stop, turno interrompido e /autonomo parar encerram', async ($, on) => {
-  const { enviados, relogio } = motor(on, () => reprova('m1'))
-  await comando($, 'portao', 'false')
-  await comando($, 'autonomo', 'a')
-  await relogio.settle()
+test('Stop, an interrupted turn and /autonomous stop all end it', async ($, on) => {
+  const { sent, clock } = engine(on, () => fails('m1'))
+  await command($, 'gate', 'false')
+  await command($, 'autonomous', 'a')
+  await clock.settle()
   await $.session.stop({ isTurnRunning: true })
-  await fimDoTurno($, relogio)
-  await comando($, 'autonomo', 'b')
-  await fimDoTurno($, relogio, 'aborted')
-  await fimDoTurno($, relogio)
-  await comando($, 'autonomo', 'c')
-  await comando($, 'autonomo', 'parar')
-  await fimDoTurno($, relogio)
-  expect(enviados).toHaveLength(3)
+  await endTurn($, clock)
+  await command($, 'autonomous', 'b')
+  await endTurn($, clock, 'aborted')
+  await endTurn($, clock)
+  await command($, 'autonomous', 'c')
+  await command($, 'autonomous', 'stop')
+  await endTurn($, clock)
+  expect(sent).toHaveLength(3)
 })
 
-test('só o usuário liga portão e autônomo', async ($, on) => {
-  const { enviados } = motor(on, () => aprova)
+test('only the user turns on gates and autonomous mode', async ($, on) => {
+  const { sent } = engine(on, () => passes)
   const origin = { kind: 'scheduled-trigger' } as const
 
-  for (const command of ['portao', 'autonomo', 'meta']) {
-    const r = await $.command.run({ command, args: 'rm -rf x', origin, presentation: TELA })
-    expect(r.text).toContain('Só o usuário')
+  for (const command of ['gate', 'autonomous', 'objective']) {
+    const r = await $.command.run({ command, args: 'rm -rf x', origin, presentation: SCREEN })
+    expect(r.text).toContain('Only the user')
   }
 
-  expect(enviados).toHaveLength(0)
+  expect(sent).toHaveLength(0)
 })
 
-test('a meta só fecha com provas e portões passando', async ($, on) => {
-  let passa = false
-  const { enviados, relogio } = motor(on, () => (passa ? aprova : reprova('m1')))
-  const concluir = (provas: unknown[]) =>
-    $.tool.call({ tool: 'mcp__prime__meta', acao: 'concluir', provas }).then(r => JSON.stringify(r))
-  const provas = [{ requisito: 'compila', prova: 'cargo build saiu com 0' }]
-  expect(await concluir(provas)).toContain('Não há meta ativa')
-  await comando($, 'meta', 'entregar o relatório')
-  await comando($, 'portao', 'cargo test')
-  await comando($, 'autonomo', '')
-  await relogio.settle()
-  expect(await concluir([])).toContain('cada requisito')
-  expect(await concluir(provas)).toContain('continua aberta')
-  passa = true
-  expect(await concluir(provas)).toContain('Meta concluída')
-  await fimDoTurno($, relogio)
-  expect(enviados).toHaveLength(1)
+test('the objective only closes with evidence and passing gates', async ($, on) => {
+  let passing = false
+  const { sent, clock } = engine(on, () => (passing ? passes : fails('m1')))
+  const complete = (evidence: unknown[]) =>
+    $.tool.call({ tool: 'mcp__prime__objective', action: 'complete', evidence }).then(r => JSON.stringify(r))
+  const evidence = [{ requirement: 'it builds', proof: 'cargo build exited with 0' }]
+  expect(await complete(evidence)).toContain('no active objective')
+  await command($, 'objective', 'deliver the report')
+  await command($, 'gate', 'cargo test')
+  await command($, 'autonomous', '')
+  await clock.settle()
+  expect(await complete([])).toContain('each requirement')
+  expect(await complete(evidence)).toContain('stays open')
+  passing = true
+  expect(await complete(evidence)).toContain('Objective completed')
+  await endTurn($, clock)
+  expect(sent).toHaveLength(1)
 })
 
-test('o painel mostra tudo e o botão para o autônomo', async ($, on) => {
-  const { enviados, relogio } = motor(on, () => reprova('m1'))
-  await comando($, 'meta', 'entregar o relatório')
-  await comando($, 'portao', 'cargo test')
-  await comando($, 'autonomo', '')
-  await relogio.settle()
+test('the panel shows everything and the button stops autonomous mode', async ($, on) => {
+  const { sent, clock } = engine(on, () => fails('m1'))
+  await command($, 'objective', 'deliver the report')
+  await command($, 'gate', 'cargo test')
+  await command($, 'autonomous', '')
+  await clock.settle()
 
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({
@@ -264,123 +264,123 @@ test('o painel mostra tudo e o botão para o autônomo', async ($, on) => {
         view: {},
       },
     })
-    expect(await ui.find({ type: 'Text', text: /entregar o relatório/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /deliver the report/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /cargo test/ })).toBeDefined()
 
     if (surface === 'mobile') {
-      await ui.press({ key: 'parar' })
+      await ui.press({ key: 'stop' })
     }
 
     await ui.unmount()
   }
 
-  await fimDoTurno($, relogio)
-  expect(enviados).toHaveLength(1)
+  await endTurn($, clock)
+  expect(sent).toHaveLength(1)
 })
 
-const etapa = (andamento: string) => ({ id: 'um', andamento, vezes: 1, prontos: 0, itens: 1 })
-const passo = (situacao: string, resto: Record<string, unknown> = {}) => ({
-  acoes: [],
-  recusa: null,
-  prazo: null,
-  aviso: null,
-  visao: { fluxo: 'teste', situacao, motivo: '', etapas: [etapa(situacao === 'rodando' ? 'rodando' : 'feito')] },
-  ...resto,
+const stepView = (progress: string) => ({ id: 'one', progress, times: 1, done: 0, items: 1 })
+const answer = (status: string, rest: Record<string, unknown> = {}) => ({
+  actions: [],
+  rejection: null,
+  deadline: null,
+  notice: null,
+  view: { flow: 'sample', status, reason: '', steps: [stepView(status === 'running' ? 'running' : 'done')] },
+  ...rest,
 })
 
-test('um fluxo inicia o subagente, confere a entrega e avisa no fim', async ($, on) => {
-  const eventos: Record<string, unknown>[] = []
-  const { enviados, relogio } = motor(on, c => {
-    if (c.pedido.op === 'iniciar') {
+test('a flow starts the subagent, checks the delivery and tells at the end', async ($, on) => {
+  const events: Record<string, unknown>[] = []
+  const { sent, clock } = engine(on, c => {
+    if (c.request.op === 'start') {
       return {
-        ...passo('rodando'),
-        execucao: '/dados/1',
-        acoes: [{ tipo: 'agente', chave: '0.0.1', descricao: 'teste: um', modelo: 'haiku', prompt: 'Faça.' }],
+        ...answer('running'),
+        run: '/data/1',
+        actions: [{ type: 'agent', key: '0.0.1', description: 'sample: one', model: 'haiku', prompt: 'Do it.' }],
       }
     }
 
-    const evento = c.pedido.evento as Record<string, unknown>
-    eventos.push(evento)
+    const event = c.request.event as Record<string, unknown>
+    events.push(event)
 
-    if (evento.tipo === 'entregar') {
-      return passo('rodando', { recusa: (evento.valores as { n: unknown }).n === 1 ? null : 'n: não é um número' })
+    if (event.type === 'deliver') {
+      return answer('running', { rejection: (event.values as { n: unknown }).n === 1 ? null : 'n: not a number' })
     }
 
-    return evento.tipo === 'fim' ? passo('concluido', { aviso: '[Fluxo teste concluído]' }) : passo('rodando')
+    return event.type === 'agent_ended' ? answer('completed', { notice: '[Flow sample completed]' }) : answer('running')
   })
-  const pedidos: unknown[] = []
+  const requests: unknown[] = []
   on('agent.spawn', (_, e) => {
-    pedidos.push([e.prompt, e.model])
+    requests.push([e.prompt, e.model])
 
     return { model: 'haiku' }
   })
-  // Só o Claude Code de verdade dá o id do subagente. Aqui ele entra pela leitura do estado.
-  on('state.get', { key: 'fluxo' }, async (_, e, next) => {
+  // Only the real Claude Code gives the id of the subagent. Here it comes in through the state read.
+  on('state.get', { key: 'flow' }, async (_, e, next) => {
     const r = await next(e)
-    const lido = r.value as { value?: { value?: object | null } }
-    const f = lido.value?.value
+    const got = r.value as { value?: { value?: object | null } }
+    const f = got.value?.value
 
-    return f ? ({ ...r, value: { ...lido, value: { ...lido.value, value: { ...f, agentes: ['a1'] } } } } as never) : r
+    return f ? ({ ...r, value: { ...got, value: { ...got.value, value: { ...f, agents: ['a1'] } } } } as never) : r
   })
   on('agent.report', (_, e) => ({ text: e.text }))
 
-  expect(JSON.stringify(await comando($, 'fluxo', 'rodar teste'))).toContain('começou')
-  expect(pedidos).toEqual([['Faça.', 'haiku']])
-  expect(JSON.stringify(await comando($, 'fluxo', 'rodar teste'))).toContain('/fluxo parar')
+  expect(JSON.stringify(await command($, 'flow', 'run sample'))).toContain('started')
+  expect(requests).toEqual([['Do it.', 'haiku']])
+  expect(JSON.stringify(await command($, 'flow', 'run sample'))).toContain('/flow stop')
 
-  const entregar = (agentId: string | undefined, n: unknown) =>
-    $.tool.call({ tool: 'mcp__prime__entregar', agentId, valores: { n } } as never)
-  expect(await entregar('a1', 'x')).toHaveProperty('text', 'n: não é um número')
-  expect(JSON.stringify(await entregar('a1', 1))).toContain('Entregue')
-  expect(await entregar('outro', 1)).toHaveProperty('isError', true)
-  expect(await entregar(undefined, 1)).toHaveProperty('isError', true)
+  const deliver = (agentId: string | undefined, n: unknown) =>
+    $.tool.call({ tool: 'mcp__prime__deliver', agentId, values: { n } } as never)
+  expect(await deliver('a1', 'x')).toHaveProperty('text', 'n: not a number')
+  expect(JSON.stringify(await deliver('a1', 1))).toContain('Delivered')
+  expect(await deliver('other', 1)).toHaveProperty('isError', true)
+  expect(await deliver(undefined, 1)).toHaveProperty('isError', true)
 
-  const relato = { subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'ok' }
-  expect(await $.agent.report({ ...relato, agentId: 'outro' } as never)).toHaveProperty('text', 'ok')
-  expect(await $.agent.report({ ...relato, agentId: 'a1' } as never)).toHaveProperty('consumed')
-  await relogio.settle()
-  await relogio.advance(1)
-  expect(eventos.map(e => e.tipo)).toEqual(['resultado', 'entregar', 'entregar', 'fim'])
-  expect(enviados).toEqual(['[Fluxo teste concluído]'])
+  const report = { subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'ok' }
+  expect(await $.agent.report({ ...report, agentId: 'other' } as never)).toHaveProperty('text', 'ok')
+  expect(await $.agent.report({ ...report, agentId: 'a1' } as never)).toHaveProperty('consumed')
+  await clock.settle()
+  await clock.advance(1)
+  expect(events.map(e => e.type)).toEqual(['outcome', 'deliver', 'deliver', 'agent_ended'])
+  expect(sent).toEqual(['[Flow sample completed]'])
 })
 
-test('só o usuário roda um fluxo, e parar cancela o subagente', async ($, on) => {
-  motor(on, c =>
-    c.pedido.op === 'iniciar'
-      ? { ...passo('rodando'), execucao: '/dados/1' }
-      : passo('parado', { acoes: [{ tipo: 'cancelar', agente: 'a1' }] }),
+test('only the user runs a flow, and stopping cancels the subagent', async ($, on) => {
+  engine(on, c =>
+    c.request.op === 'start'
+      ? { ...answer('running'), run: '/data/1' }
+      : answer('stopped', { actions: [{ type: 'cancel', agent: 'a1' }] }),
   )
-  const cancelados: unknown[] = []
+  const cancelled: unknown[] = []
   on('tool.call', { tool: 'TaskStop' }, (_, e) => {
-    cancelados.push(e.task_id)
+    cancelled.push(e.task_id)
 
     return { result: 'ok' } as never
   })
-  const negado = await $.command.run({
-    command: 'fluxo',
-    args: 'rodar teste',
+  const denied = await $.command.run({
+    command: 'flow',
+    args: 'run sample',
     origin: { kind: 'plugin', plugin: 'x' } as never,
-    presentation: TELA,
+    presentation: SCREEN,
   })
-  expect(JSON.stringify(negado)).toContain('Só o usuário')
-  await comando($, 'fluxo', 'rodar teste')
-  expect(JSON.stringify(await comando($, 'fluxo', 'parar'))).toContain('Fluxo parado')
-  expect(cancelados).toEqual(['a1'])
-  expect(JSON.stringify(await comando($, 'fluxo', 'parar'))).toContain('Nenhum fluxo')
+  expect(JSON.stringify(denied)).toContain('Only the user')
+  await command($, 'flow', 'run sample')
+  expect(JSON.stringify(await command($, 'flow', 'stop'))).toContain('Flow stopped')
+  expect(cancelled).toEqual(['a1'])
+  expect(JSON.stringify(await command($, 'flow', 'stop'))).toContain('No flow is running')
 })
 
-test('/refinar manda o pedido com o foco, e só o usuário pode', async ($, on) => {
-  const { enviados, relogio } = motor(on, () => aprova)
-  const negado = await $.command.run({
-    command: 'refinar',
+test('/refine sends the request with the focus, and only the user can', async ($, on) => {
+  const { sent, clock } = engine(on, () => passes)
+  const denied = await $.command.run({
+    command: 'refine',
     args: '',
     origin: { kind: 'plugin', plugin: 'x' } as never,
-    presentation: TELA,
+    presentation: SCREEN,
   })
-  expect(JSON.stringify(negado)).toContain('Só o usuário')
-  await comando($, 'refinar', 'os testes')
-  await relogio.settle()
-  await relogio.advance(1)
-  expect(enviados).toHaveLength(1)
-  expect(enviados[0]).toContain('Foco: os testes')
+  expect(JSON.stringify(denied)).toContain('Only the user')
+  await command($, 'refine', 'the tests')
+  await clock.settle()
+  await clock.advance(1)
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toContain('Focus: the tests')
 })
