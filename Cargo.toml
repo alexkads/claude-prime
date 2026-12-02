@@ -1,6 +1,6 @@
 [package]
 name = "prime-flow"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Runs the flows of the prime mod: it decides the next step, the mod carries it out"
 license = "MIT"

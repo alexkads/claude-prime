@@ -26,7 +26,8 @@ pub fn list(levels: &[Level]) -> Value {
 }
 
 /// Finds by name and checks everything before any step runs.
-pub fn find(levels: &[Level], name: &str) -> Result<Machine, String> {
+/// The second value is the level it came from.
+pub fn find(levels: &[Level], name: &str) -> Result<(Machine, String), String> {
     if name.is_empty() {
         return Err("Say the name of the flow.".to_string());
     }
@@ -40,7 +41,7 @@ pub fn find(levels: &[Level], name: &str) -> Result<Machine, String> {
     let machine = pa_factory::load_machine_dir(&flow.path).map_err(|problems| join(&problems))?;
     let problems = unsupported(&machine);
     if problems.is_empty() {
-        Ok(machine)
+        Ok((machine, flow.source.clone()))
     } else {
         Err(problems.join("\n"))
     }

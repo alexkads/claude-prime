@@ -1,8 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { On, TurnUsage } from 'claude-code'
 
-import { parseRequest } from '../hooks/rules'
+import { cellLine, parseGate, parseRequest } from '../hooks/rules'
 
 type Call = { script: string; request: Record<string, unknown> }
 
@@ -10,22 +10,48 @@ const USER = { kind: 'sdk' } as const
 const SCREEN = { isFullscreen: false, columns: 100 }
 
 /** The engine beneath the mod: `respond` plays the Python scripts. */
-function engine(on: On, respond: (c: Call) => unknown) {
+function engine(on: On, respond: (c: Call) => unknown, stepUsage: TurnUsage | null = null) {
   const sent: string[] = []
   const calls: Call[] = []
+  /** The ids of the cards, and what the mod wrote in the prompt and in the toasts. */
+  const placed: string[] = []
+  const prompt = { text: '' }
+  const conversation = { isFull: false }
+  const toasts: string[] = []
   const clock = mock.clock(on)
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__prime__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => {
+    toasts.push(String(e.text))
+
+    return { value: undefined }
+  })
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('ui.place', (_, e) => {
+    if (conversation.isFull) {
+      throw new Error('the conversation takes no more cards')
+    }
+
+    placed.push(e.id)
+
+    return { value: { isPlaced: true, requestId: e.id } }
+  })
+  on('prompt.read', () => ({ value: { text: prompt.text, cursor: 0 } }))
+  on('prompt.fill', (_, e) => {
+    prompt.text = e.text
+
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
   on('session.id', () => ({ value: 's1' }))
   on('session.cwd', () => ({ value: '/project' }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '42' } }))
   on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('classic.Stop', () => ({}))
   on('turn.step', async function* (_, e) {
-    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn' as const, usage: null }
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn' as const, usage: stepUsage }
   })
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('prompt.submit', (_, e) => {
@@ -33,7 +59,15 @@ function engine(on: On, respond: (c: Call) => unknown) {
 
     return { text: e.text }
   })
-  on('process.run', (_, e) => {
+  on('process.spawn', async function* (_, e) {
+    const script = e.argv.slice(1).join(' ').replace(/^.*\/scripts\//, '')
+    const call = { script, request: JSON.parse(String(e.input ?? '{}')) as Record<string, unknown> }
+    calls.push(call)
+    yield { stream: 'stdout' as const, text: JSON.stringify(await respond(call)) }
+
+    return { value: { code: 0, signal: null } }
+  })
+  on('process.run', async (_, e) => {
     const call = {
       script: e.argv.slice(1).join(' ').replace(/^.*\/scripts\//, ''),
       request: JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown>,
@@ -43,7 +77,7 @@ function engine(on: On, respond: (c: Call) => unknown) {
     return {
       value: {
         exitCode: 0,
-        stdout: JSON.stringify(respond(call)),
+        stdout: JSON.stringify(await respond(call)),
         stderr: '',
         isStdoutTruncated: false,
         isStderrTruncated: false,
@@ -51,11 +85,29 @@ function engine(on: On, respond: (c: Call) => unknown) {
     }
   })
 
-  return { sent, calls, clock }
+  return { sent, calls, clock, placed, prompt, toasts, conversation }
 }
 
 const command = ($: Engine, command: string, args: string) =>
   $.command.run({ command, args, origin: USER, presentation: SCREEN })
+
+const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
+
+type Drawing = Awaited<ReturnType<Engine['ui']['mount']>>
+
+const draw = ($: Engine, component: string, props: object, surface: (typeof SURFACES)[number] = 'desktop'): Promise<Drawing> =>
+  $.ui.mount({ plugin: 'prime', component, requestId: 'prime', surface, props } as never)
+
+const pane = ($: Engine, placement: 'dock' | 'widget', surface?: (typeof SURFACES)[number]) =>
+  draw(
+    $,
+    'Pane',
+    { title: 'Prime', isFocused: false, bodyColumns: 40, placement, scroll: { offset: 0, bodyRows: 20 }, view: {} },
+    surface,
+  )
+
+const has = async (ui: Drawing, text: RegExp) => (await ui.find({ type: 'Text', text })) !== undefined
+const button = async (ui: Drawing, key: string) => (await ui.find({ key } as never)) !== undefined
 
 let turn = 0
 
@@ -179,10 +231,8 @@ test('tells when a bash() ends, only with the conversation idle', async ($, on) 
   expect(sent[0]).toContain('broke')
 })
 
-test('with no change in the files, the attempt counts until the gate runs out', async ($, on) => {
-  const { sent, calls, clock } = engine(on, c =>
-    c.request.previous === 'm1' ? { skipped: true, fingerprint: 'm1' } : fails('m1'),
-  )
+test('a failed gate always runs again, and the attempts run out', async ($, on) => {
+  const { sent, calls, clock } = engine(on, () => fails('m1'))
   await command($, 'gate', 'false')
   await command($, 'autonomous', '--rounds 50 --turns 50 go')
 
@@ -190,7 +240,7 @@ test('with no change in the files, the attempt counts until the gate runs out', 
     await endTurn($, clock)
   }
 
-  expect(calls).toHaveLength(4)
+  expect(calls.map(c => c.request.previous)).toEqual([null, null, null, null])
   expect(sent).toHaveLength(5)
   expect(sent[4]).toContain('failed 4 times')
 })
@@ -383,4 +433,451 @@ test('/refine sends the request with the focus, and only the user can', async ($
   await clock.advance(1)
   expect(sent).toHaveLength(1)
   expect(sent[0]).toContain('Focus: the tests')
+})
+
+test('a gate that passed is skipped while nothing changes, except in /gate run', async ($, on) => {
+  const { calls } = engine(on, () => passes)
+  await command($, 'gate', '--minutes 15 cargo test')
+  expect((await command($, 'gate', 'run')).text).toContain('Every gate passed')
+  await command($, 'objective', 'x')
+  await $.tool.call({
+    tool: 'mcp__prime__objective',
+    action: 'complete',
+    evidence: [{ requirement: 'a', proof: 'b' }],
+  } as never)
+  await command($, 'gate', 'run')
+  expect(calls.map(c => c.request.previous)).toEqual([null, 'm', null])
+  expect(calls[0]?.request).toEqual({ command: 'cargo test', cwd: '/project', timeout: 900, previous: null })
+})
+
+test('a check outside the end of the turn does not use up an attempt', async ($, on) => {
+  const { clock } = engine(on, () => fails('m1'))
+  await command($, 'gate', 'false')
+  await command($, 'objective', 'x')
+  await command($, 'autonomous', '--rounds 9')
+  await clock.settle()
+
+  for (let i = 0; i < 5; i += 1) {
+    await $.tool.call({
+      tool: 'mcp__prime__objective',
+      action: 'complete',
+      evidence: [{ requirement: 'a', proof: 'b' }],
+    } as never)
+    expect((await command($, 'gate', 'run')).text).toContain('test X failed')
+  }
+
+  await endTurn($, clock)
+  expect((await command($, 'prime', '')).text).toContain('round 1 of 9')
+})
+
+test('/gate removes one by number and reads --minutes', async ($, on) => {
+  engine(on, () => passes)
+  await command($, 'gate', 'one')
+  await command($, 'gate', 'two')
+  expect((await command($, 'gate', 'remove 3')).text).toContain('no gate 3')
+  expect((await command($, 'gate', 'remove 1')).text).toContain('removed: one')
+  const text = (await command($, 'gate', '')).text
+  expect(text).toContain('1. · two')
+  expect(text).not.toContain('one')
+  expect(parseGate('npm test -- --minutes 3')).toEqual({ command: 'npm test -- --minutes 3' })
+
+  for (const wrong of ['--minutes', '--minutes 0 x', '--minutes 121 x', '--minutes 5']) {
+    expect(parseGate(wrong)).toHaveProperty('error')
+  }
+})
+
+test('autonomous mode waits for a bash() instead of spending a round', async ($, on) => {
+  let finish = (_: unknown) => {}
+  const ended = new Promise(resolve => (finish = resolve))
+  const notice = { command: 'make', code: 0, seconds: 9, output: 'built', file: '/tmp/p.log' }
+  const { sent, calls, clock } = engine(on, c => {
+    if (c.script === 'repl.py wait') {
+      return ended
+    }
+
+    if (c.script === 'repl.py collect') {
+      return { notices: [notice], pending: 0 }
+    }
+
+    return c.script === 'gate.py' ? passes : { output: '', error: null, pending: 1 }
+  })
+  const ranGate = () => calls.some(c => c.script === 'gate.py')
+  await command($, 'gate', 'true')
+  await command($, 'autonomous', 'go')
+  await clock.settle()
+  await $.tool.call({ tool: 'mcp__prime__python', code: 'bash("make")' })
+  await endTurn($, clock)
+  expect(ranGate()).toBe(false)
+  expect(sent).toHaveLength(1)
+  finish({ state: 'ready' })
+  await clock.settle()
+  expect(sent).toHaveLength(2)
+  expect(sent[1]).toContain('`make` exited with 0')
+  await endTurn($, clock)
+  expect(ranGate()).toBe(true)
+  expect((await command($, 'prime', '')).text).toContain('every gate passed')
+})
+
+test('a background task that never ends holds autonomous mode for ten minutes', async ($, on) => {
+  const { sent, clock } = engine(on, () => fails('m1'))
+  await command($, 'gate', 'false')
+  await command($, 'autonomous', 'go')
+  await clock.settle()
+  await $.turn.start({ turnId: 'b1', text: '' })
+  await $.classic.Stop({
+    stop_hook_active: false,
+    background_tasks: [{ id: 's1', type: 'shell', status: 'running', description: 'server' }],
+  } as never)
+  await $.turn.complete({ answer: 'ok', durationMs: 1, isAborted: false, turnId: 'b1', reason: 'answer' } as never)
+  await clock.settle()
+  expect(sent).toHaveLength(1)
+  await clock.advance(9 * 60_000)
+  expect(sent).toHaveLength(1)
+  await clock.advance(60_000)
+  await clock.settle()
+  expect(sent).toHaveLength(2)
+  expect(sent[1]).toContain('still running in the background')
+})
+
+test('repeated context does not count as tokens, and subagents do', async ($, on) => {
+  const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 300, model: 'm' }
+  const { clock } = engine(on, () => fails('m1'), usage)
+  await command($, 'gate', 'false')
+  await command($, 'autonomous', 'go')
+  await clock.settle()
+  await $.turn.complete({
+    answer: 'ok',
+    durationMs: 1,
+    isAborted: false,
+    turnId: 'sub',
+    agentId: 'a9',
+    reason: 'answer',
+    usage: { ...usage, output_tokens: 999, cache_creation_input_tokens: 0 },
+  } as never)
+  await endTurn($, clock, 'answer', 2)
+  // 500 of the turn, less the 300 of its first response, plus 1000 of the subagent.
+  expect((await command($, 'prime', '')).text).toContain('1200 of 80000 tokens')
+})
+
+test('the line above the prompt says that prime is there and what it is doing', async ($, on) => {
+  const { clock } = engine(on, () => fails('m1'))
+  const band = async (surface: 'terminal' | 'desktop' | 'vscode' | 'mobile') =>
+    $.ui.mount({
+      plugin: 'prime',
+      component: 'AbovePrompt',
+      surface,
+      props: {
+        hasSurvey: false,
+        isCollapsed: false,
+        isWorking: false,
+        maxRows: 10,
+        bodyColumns: 80,
+        scroll: { offset: 0, bodyRows: 10 },
+        view: {},
+      },
+    } as never)
+
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const ui = await band(surface)
+    expect(await ui.find({ type: 'Text', text: /◆ Prime/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /ready/ })).toBeDefined()
+    expect(await ui.find({ key: 'stop' } as never)).toBeUndefined()
+    await ui.unmount()
+  }
+
+  await command($, 'objective', 'deliver the report')
+  await command($, 'gate', 'false')
+  await command($, 'autonomous', '')
+  await endTurn($, clock)
+  const ui = await band('desktop')
+  const line = (await ui.find({ type: 'Text', text: /round 1 of 3/ }))?.text
+  expect(line).toContain('gates 0 of 1 passed (1 failed)')
+  expect(line).toContain('objective active: deliver the report')
+  await ui.press({ key: 'stop' })
+  expect((await command($, 'prime', '')).text).toContain('you asked to stop')
+  await ui.unmount()
+})
+
+test('only the user approves a flow of the project', async ($, on) => {
+  const { calls } = engine(on, () => ({ text: 'Approved: sample' }))
+  const denied = await $.command.run({
+    command: 'flow',
+    args: 'approve sample',
+    origin: { kind: 'plugin', plugin: 'x' } as never,
+    presentation: SCREEN,
+  })
+  expect(JSON.stringify(denied)).toContain('Only the user')
+  expect(calls).toHaveLength(0)
+  expect(JSON.stringify(await command($, 'flow', 'approve sample'))).toContain('Approved')
+  expect(calls[0]?.request).toEqual({ op: 'approve', name: 'sample', cwd: '/project' })
+})
+
+test('the panel draws the limits and the failed output, and runs the gates', async ($, on) => {
+  let passing = false
+  const { calls, clock, toasts } = engine(on, () => (passing ? passes : { ...fails('m1'), output: '\u001b[31mtest X failed\u001b[0m' }))
+  await command($, 'objective', 'deliver the report')
+  await command($, 'gate', 'cargo test')
+  await command($, 'autonomous', '')
+  await endTurn($, clock)
+
+  for (const surface of SURFACES) {
+    const ui = await pane($, 'dock', surface)
+    expect(await has(ui, /failure 1 of 4/)).toBe(true)
+    expect(await has(ui, /^1 of 3$/)).toBe(true)
+    expect(await ui.find({ type: 'Code' })).toBeDefined()
+    await ui.unmount()
+  }
+
+  passing = true
+  const ui = await pane($, 'dock')
+  await ui.press({ key: 'run-gates' })
+  expect(calls.filter(c => c.script === 'gate.py')).toHaveLength(2)
+  expect(toasts.at(-1)).toBe('Every gate passed.')
+  expect(await has(ui, /failure/)).toBe(false)
+  await ui.unmount()
+})
+
+test('a gate that is running shows it, and has no button to run again', async ($, on) => {
+  let finish = (_: unknown) => {}
+  engine(on, () => new Promise(resolve => (finish = resolve)))
+  await command($, 'gate', 'cargo test')
+  const run = command($, 'gate', 'run')
+  const ui = await pane($, 'dock')
+
+  while (!(await has(ui, /^running$/))) {
+    await Promise.resolve()
+  }
+
+  expect(await button(ui, 'run-gates')).toBe(false)
+  finish(passes)
+  await run
+  expect(await has(ui, /^running$/)).toBe(false)
+  expect(await button(ui, 'run-gates')).toBe(true)
+  await ui.unmount()
+})
+
+test('the small panel has the essential and no button', async ($, on) => {
+  const { clock } = engine(on, () => fails('m1'))
+  await command($, 'objective', 'deliver the report')
+  await command($, 'gate', 'cargo test')
+  await command($, 'autonomous', '')
+  await endTurn($, clock)
+  const ui = await pane($, 'widget')
+  expect(await has(ui, /deliver the report/)).toBe(true)
+  expect(await has(ui, /round 1 of 3 · gates 0 of 1/)).toBe(true)
+  expect(await ui.find({ type: 'Button' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('each check of autonomous mode leaves a card with every gate', async ($, on) => {
+  let passing = false
+  const { clock, placed } = engine(on, c => (passing || c.request.command === 'fmt' ? passes : fails('m1')))
+
+  for (const gate of ['fmt', 'cargo test', 'lint']) {
+    await command($, 'gate', gate)
+  }
+
+  await command($, 'autonomous', 'go')
+  await endTurn($, clock)
+  expect(placed).toHaveLength(1)
+
+  for (const surface of SURFACES) {
+    const ui = await draw($, 'Placed', { plugin: 'prime', id: placed[0] }, surface)
+    expect(await has(ui, /Gates: 1 of 3 passed/)).toBe(true)
+    expect(await has(ui, /first check/)).toBe(true)
+    expect(await has(ui, /test X failed/)).toBe(true)
+    expect(await has(ui, /did not run/)).toBe(true)
+    expect(await has(ui, /went back to Claude/)).toBe(true)
+    await ui.unmount()
+  }
+
+  passing = true
+  await endTurn($, clock)
+  const last = await draw($, 'Placed', { plugin: 'prime', id: placed[1] })
+  expect(await has(last, /Gates: 3 of 3 passed/)).toBe(true)
+  expect(await has(last, /Autonomous mode ended/)).toBe(true)
+  await last.unmount()
+  // The first card keeps what it said.
+  const first = await draw($, 'Placed', { plugin: 'prime', id: placed[0] })
+  expect(await has(first, /Gates: 1 of 3 passed/)).toBe(true)
+  await first.unmount()
+})
+
+test('a conversation that takes no card does not stop autonomous mode', async ($, on) => {
+  const { sent, clock, conversation } = engine(on, () => fails('m1'))
+  conversation.isFull = true
+  await command($, 'gate', 'false')
+  await command($, 'autonomous', 'go')
+  await endTurn($, clock)
+  expect(sent).toHaveLength(2)
+})
+
+test('the card of a closed objective has the evidence and what it took', async ($, on) => {
+  const { clock, placed } = engine(on, () => passes)
+  await command($, 'objective', 'deliver the report')
+  await command($, 'gate', 'cargo test')
+  await command($, 'autonomous', '')
+  await clock.settle()
+  await $.tool.call({
+    tool: 'mcp__prime__objective',
+    action: 'complete',
+    evidence: [{ requirement: 'it builds', proof: 'cargo build exited with 0' }],
+  } as never)
+  expect(placed).toHaveLength(0)
+  await endTurn($, clock)
+  const ui = await draw($, 'Placed', { plugin: 'prime', id: placed[0] })
+  expect(await has(ui, /deliver the report/)).toBe(true)
+  expect(await has(ui, /cargo build exited with 0/)).toBe(true)
+  expect(await has(ui, /1 gate passed · 0 of 3 rounds · 1 minute · 500 tokens/)).toBe(true)
+  await ui.unmount()
+  await endTurn($, clock)
+  expect(placed.filter(id => id.startsWith('closed'))).toHaveLength(1)
+})
+
+test('a wait leaves a line with the command', async ($, on) => {
+  const { clock, placed } = engine(on, c => {
+    if (c.script === 'repl.py wait') {
+      return new Promise(() => {})
+    }
+
+    return c.script === 'gate.py' ? passes : { output: '', error: null, pending: 1, commands: ['make all'] }
+  })
+  await command($, 'gate', 'true')
+  await command($, 'autonomous', 'go')
+  await clock.settle()
+  await $.tool.call({ tool: 'mcp__prime__python', code: 'bash("make all")' })
+  await endTurn($, clock)
+  expect(placed).toHaveLength(1)
+  const ui = await draw($, 'Placed', { plugin: 'prime', id: placed[0] })
+  expect(await has(ui, /make all/)).toBe(true)
+  expect(await has(ui, /up to 10 minutes, no tokens spent/)).toBe(true)
+  await ui.unmount()
+})
+
+test('the line under a Python cell is the last thing it printed', () => {
+  expect(cellLine('a\n3 files changed\n')).toBe('3 files changed')
+  expect(cellLine([{ type: 'text', text: 'a\nb' }])).toBe('b')
+  expect(cellLine({ content: [{ type: 'text', text: 'b' }] })).toBe('b')
+  expect(cellLine({ result: '(no output)' })).toBe('')
+  expect(cellLine('b\n[full output: /tmp/x.log]')).toBe('b · the full output stayed in a file')
+  expect(cellLine(undefined)).toBe('')
+})
+
+test('only the Python cells get the line', async ($, on) => {
+  engine(on, () => passes)
+  const props = { tool_use_id: 't', tool: 'mcp__prime__python', input: {}, isRunning: false, isErrored: false, isInterrupted: false }
+
+  for (const [change, shown] of [
+    [{ output: 'a\n3 files changed' }, true],
+    [{ output: 'a\n3 files changed', isRunning: true }, false],
+    [{ output: 'a\n3 files changed', tool: 'Bash' }, false],
+  ] as const) {
+    const ui = await draw($, 'ToolUse', { ...props, ...change })
+    expect(await has(ui, /^3 files changed$/)).toBe(shown)
+    await ui.unmount()
+  }
+})
+
+const REFUSAL = {
+  text: 'The flow sample comes from this project, and you have not approved its current files. Nothing ran.\nFolder: /project/.claude/flows/sample',
+  flow: 'sample',
+  folder: '/project/.claude/flows/sample',
+  shown: '/data/1/flow',
+  steps: [{ id: 'list', work: 'runs list.py', python: true, next: 'review' }],
+  files: [
+    { name: 'flow.toml', change: 'same', diff: '' },
+    { name: 'list.py', change: 'changed', diff: '@@ -1 +1 @@\n-print(1)\n+print(2)' },
+  ],
+  hidden: [] as string[],
+}
+
+/** In the real Claude Code, the row of a mod command has no arguments, and the text begins with the name of the mod. */
+const refused = ($: Engine, surface?: (typeof SURFACES)[number], text = REFUSAL.text) =>
+  draw($, 'CommandOutput', { command: 'flow', args: '', text: `prime: ${text}`, isErrored: false }, surface)
+
+test('the button approves the files shown and runs the flow', async ($, on) => {
+  const requests: Record<string, unknown>[] = []
+  const { sent, clock } = engine(on, c => {
+    requests.push(c.request)
+
+    if (c.request.op === 'approve_shown') {
+      return {}
+    }
+
+    return requests.length === 1 ? { refusal: REFUSAL } : { ...answer('completed', { notice: '[Flow sample completed]' }), run: '/data/2' }
+  })
+  expect((await command($, 'flow', 'run sample')).text).toBe(REFUSAL.text)
+
+  for (const surface of SURFACES) {
+    const ui = await refused($, surface)
+    expect(await has(ui, /wants to run the flow sample/)).toBe(true)
+    expect(await has(ui, /without asking/)).toBe(true)
+    expect(await ui.find({ type: 'Code' })).toBeDefined()
+    expect(await button(ui, 'approve')).toBe(true)
+    await ui.unmount()
+  }
+
+  const other = await refused($, 'desktop', REFUSAL.text.replace('sample', 'another'))
+  expect(await button(other, 'approve')).toBe(false)
+  await other.unmount()
+
+  const ui = await refused($)
+  await ui.press({ key: 'approve' })
+  expect(requests.map(r => r.op)).toEqual(['start', 'approve_shown', 'start'])
+  expect(requests[1]).toEqual({ op: 'approve_shown', folder: REFUSAL.folder, shown: REFUSAL.shown, cwd: '/project' })
+  expect(requests[2]?.text).toBe('sample')
+  expect(await has(ui, /^Approved\. .*started/)).toBe(true)
+  await clock.advance(1)
+  expect(sent[0]).toContain('The user approved this flow with the button')
+  expect(await button(ui, 'approve')).toBe(false)
+  await ui.unmount()
+})
+
+test('files that changed after the card are asked for again', async ($, on) => {
+  let starts = 0
+  engine(on, c => (c.request.op === 'start' ? { refusal: { ...REFUSAL, shown: `/data/${(starts += 1)}/flow` } } : {}))
+  await command($, 'flow', 'run sample')
+  const ui = await refused($)
+  await ui.press({ key: 'approve' })
+  expect(starts).toBe(2)
+  expect(await button(ui, 'approve')).toBe(true)
+  expect(await has(ui, /^Approved/)).toBe(false)
+  await ui.press({ key: 'refuse' })
+  expect(await has(ui, /Not approved\. Nothing ran/)).toBe(true)
+  expect(await button(ui, 'approve')).toBe(false)
+  await ui.unmount()
+})
+
+test('a file that the card cannot show takes the button away', async ($, on) => {
+  engine(on, () => ({ refusal: { ...REFUSAL, hidden: ['data.bin'] } }))
+  await command($, 'flow', 'run sample')
+  const ui = await refused($)
+  expect(await button(ui, 'approve')).toBe(false)
+  expect(await has(ui, /cannot show: data\.bin.*\/flow approve sample/)).toBe(true)
+  await ui.unmount()
+})
+
+test('the right-click menu writes the command and leaves the sending to the user', async ($, on) => {
+  const { sent, prompt, toasts } = engine(on, () => passes)
+  const menu = (props: object) => draw($, 'ContextMenu', props)
+  const code = await menu({ code: { text: '$ cargo test\n', isBlock: true } })
+  expect(await button(code, 'objective')).toBe(false)
+  await code.press({ key: 'gate' })
+  expect(prompt.text).toBe('/gate cargo test')
+  await code.unmount()
+
+  const selection = await menu({ selection: { text: 'deliver the report' } })
+  expect(await button(selection, 'gate')).toBe(false)
+  await selection.press({ key: 'objective' })
+  expect(prompt.text).toBe('/gate cargo test')
+  expect(toasts.at(-1)).toContain('The prompt has text')
+  prompt.text = ''
+  await selection.press({ key: 'objective' })
+  expect(prompt.text).toBe('/objective deliver the report')
+  await selection.unmount()
+
+  const block = await menu({ code: { text: 'a\nb', isBlock: true } })
+  expect(await button(block, 'gate')).toBe(false)
+  await block.unmount()
+  expect(sent).toHaveLength(0)
 })

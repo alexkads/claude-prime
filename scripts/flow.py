@@ -1,12 +1,18 @@
 """Calls the flow program (Rust), building it the first time. One JSON in, one JSON out."""
 
-import fcntl
-import hashlib
 import json
 import os
+import sys
+
+if os.name == "nt":
+    print(json.dumps({"error": "prime works on macOS and Linux, not on Windows."}))
+    sys.exit()
+
+import difflib
+import fcntl
+import hashlib
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -55,22 +61,87 @@ def build(target):
             shutil.rmtree(old, ignore_errors=True)
 
 
+MAX_SHOWN = 60_000  # characters, in all the files of one request for approval
+
+
+def contents(folder):
+    if not folder:
+        return {}
+    paths = (p for p in Path(folder).rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    return {str(p.relative_to(folder)): p.read_bytes() for p in paths}
+
+
+def readable(data):
+    """The lines of a file, or None when the screen could show something other than what it holds:
+    binary, control characters, or the invisible ones that reorder or hide text."""
+    try:
+        text = data.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        return None
+    if not all(c in "\n\t" or c.isprintable() for c in text):
+        return None
+    return text.removesuffix("\n").split("\n") if text else []
+
+
+def compare(shown, saved):
+    """What the user needs to see to approve `shown`. `hidden` are the files that do not fit or cannot
+    be read: with any of them, the mod does not offer the button that approves."""
+    new, old = contents(shown), contents(saved)
+    files, hidden, room = [], [], MAX_SHOWN
+    for name in sorted({*new, *old}):
+        before, after = old.get(name), new.get(name)
+        if before == after:
+            change = "same"
+        else:
+            change = "new" if before is None else "removed" if after is None else "changed"
+        file = {"name": name if name.isprintable() else ascii(name), "change": change, "diff": ""}
+        files.append(file)
+        if change in ("same", "removed"):
+            continue
+        size = len(before or b"") + len(after)
+        lines = [readable(before or b""), readable(after)]
+        if size > MAX_SHOWN or lines[1] is None or not name.isprintable():
+            hidden.append(file["name"])
+            continue
+        # An approved file that cannot be read is compared with nothing: the new one appears whole.
+        diff = difflib.unified_diff(lines[0] or [], lines[1], lineterm="")
+        text = "\n".join(list(diff)[2:])
+        room -= len(text)
+        if room < 0:
+            hidden.append(file["name"])
+        else:
+            file["diff"] = text
+    return {"files": files, "hidden": hidden}
+
+
 def main():
     request = json.load(sys.stdin)
     if "cwd" in request:
         request["root"] = str(DATA / "runs")
+        request["approved"] = str(DATA / "approved")
+        project = Path(request["cwd"]) / ".claude" / "flows"
+        user = Path.home() / ".claude" / "flows"
         request["levels"] = [
-            {"name": "project", "dir": str(Path(request["cwd"]) / ".claude" / "flows")},
-            {"name": "user", "dir": str(Path.home() / ".claude" / "flows")},
+            {"name": "project", "dir": str(project)},
+            {"name": "user", "dir": str(user)},
             {"name": "prime", "dir": str(ROOT / "flows")},
         ]
+        if project.resolve() == user.resolve():  # opened in the home folder: the flows are the user's own
+            del request["levels"][0]
     try:
         r = subprocess.run([program()], input=json.dumps(request), capture_output=True, text=True)
     except (RuntimeError, OSError) as error:
         print(json.dumps({"error": str(error)}))
         return
     sys.stderr.write(r.stderr)
-    sys.stdout.write(r.stdout)
+    output = r.stdout
+    if request.get("op") == "start" and r.returncode == 0:
+        response = json.loads(output)
+        refusal = response.get("refusal")
+        if refusal:
+            refusal.update(compare(refusal["shown"], refusal.pop("saved")))
+            output = json.dumps(response)
+    sys.stdout.write(output)
     sys.exit(r.returncode)
 
 

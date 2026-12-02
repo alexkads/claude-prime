@@ -32,7 +32,7 @@ class TimeLimit(BaseException):
 class Process:
     """A command started by bash(). Its output goes to a file, not into the context."""
 
-    def __init__(self, command, number, folder, cwd):
+    def __init__(self, command, number, folder, cwd, notify):
         self.command = command
         self.file = os.path.join(folder, "process-%d.log" % number)
         self._notice = os.path.join(folder, "notice-%d" % number)
@@ -45,7 +45,20 @@ class Process:
             )
         self.pid = self._p.pid
         self._unreported = True
-        open(self._notice + ".waiting", "w").close()
+        with open(self._notice + ".waiting", "w", encoding="utf-8") as f:
+            f.write(command)
+        self.notify = notify
+
+    @property
+    def notify(self):
+        """Whether the end of the command raises a notice. False for a server, which never ends."""
+        return self._notify
+
+    @notify.setter
+    def notify(self, value):
+        self._notify = value
+        if not value:
+            self._seen()
 
     def _seen(self):
         """The code already has the result: nothing to report."""
@@ -124,9 +137,9 @@ class Kernel:
         self.module.__dict__.update(bash=self.bash, processes=self.processes)
         sys.modules["__main__"] = self.module
 
-    def bash(self, command, cwd=None):
+    def bash(self, command, cwd=None, notify=True):
         """Starts a command in the background and returns a Process."""
-        process = Process(command, len(self.processes) + 1, self.folder, cwd)
+        process = Process(command, len(self.processes) + 1, self.folder, cwd, notify)
         self.processes.append(process)
         return process
 
@@ -247,6 +260,7 @@ class Kernel:
             for p in self.processes[before:]:
                 p.code  # what began and ended in this cell raises no notice
             response["pending"] = len(glob.glob(os.path.join(self.folder, "notice-*")))
+            response["commands"] = [p.command for p in self.processes if p._unreported]
         send(connection, response)
 
     def serve(self, server):

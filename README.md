@@ -30,7 +30,7 @@ In the terminal:
 claude plugin install prime --marketplace alexkads/claude-prime
 ```
 
-Open a new session and type `/prime`. If the panel opens, it is working.
+Open a new session. A line with **◆ Prime** appears above the prompt: the mod is on. It shows the autonomous mode, the gates, the flow and the objective, and its Panel button opens the same panel as `/prime`.
 
 ## First use
 
@@ -60,11 +60,12 @@ For a quick task, without an objective:
 | Command | What it does |
 | --- | --- |
 | `/objective <text>` | Sets the objective. Also `/objective pause`, `/objective resume` and `/objective clear`. |
-| `/gate <command>` | Adds a command that says whether the work is done. Also `/gate clear`. |
+| `/gate [--minutes N] <command>` | Adds a command that says whether the work is done. Also `/gate run`, `/gate remove <number>` and `/gate clear`. |
 | `/autonomous [options] [task]` | Works without asking. Also `/autonomous stop`. |
 | `/flow` | Lists the flows and shows the one that is running. |
 | `/flow run <name> [parameter=value]` | Starts a flow. |
 | `/flow check <name>` | Shows the steps and points out errors, without running anything. |
+| `/flow approve <name>` | Approves the current files of a flow that comes from the project. |
 | `/flow stop` and `/flow resume` | Stops for good, or continues a paused flow. |
 | `/refine [focus]` | Looks in the conversation for what is worth saving and proposes a small change. |
 | `/prime` | Opens the panel. `/prime reset` clears the Python variables. |
@@ -72,6 +73,16 @@ For a quick task, without an objective:
 You are the one who decides: Claude cannot create an objective or a gate, turn on autonomous mode or start a flow on its own.
 
 The objective command is not called `/goal` because Claude Code already has a command with that name.
+
+## What you see
+
+- **The line above the prompt** says that the mod is on and what it is doing. It has the Panel button and, in autonomous mode, Stop.
+- **The panel** has the objective, the gates with the output of the one that failed, how much of each limit is used and the steps of the flow. From it you run the gates, stop autonomous mode and stop the flow. In the desktop app you can minimize it: it then shows only the essential.
+- **Cards in the conversation**, in autonomous mode: the result of the gates at the end of each turn, and what it is waiting for when something runs in the background. Closing an objective also leaves a card, with the proof of each requirement. They are for you: Claude does not read them, and they spend no tokens. The last 30 stay.
+- **A line under each Python cell** has the last thing it printed, so you do not need to open the cell.
+- **The right-click menu**, only in the desktop app: on a one-line command, "Add as gate"; on selected text, "Set as objective". They write the command in the prompt, and you send it.
+
+Each app paints all this its own way.
 
 ## Each part in more detail
 
@@ -85,7 +96,9 @@ Claude itself writes the proof, and the mod cannot tell whether it is good. The 
 
 ### Gates
 
-A gate passes when the command exits with code 0. In a Git project, a gate that failed does not run again until some file changes.
+A gate passes when the command exits with code 0. In a Git project, a gate that passed does not run again until some file changes. A gate that failed always runs again.
+
+`/gate run` runs them all now, without autonomous mode. A gate may run for 5 minutes. For a slower one, say how long: `/gate --minutes 20 npm run e2e`.
 
 ### Autonomous mode
 
@@ -94,9 +107,13 @@ A gate passes when the command exits with code 0. In a Git project, a gate that 
 | Times the mod tells Claude to continue | 3 | `--rounds 5` |
 | Model responses | 12 | `--turns 30` |
 | Time | 30 minutes | `--minutes 60` |
-| Tokens (input, output and cache writes) | 80,000 | `--tokens 200000` |
+| New tokens, of the conversation and of its subagents | 80,000 | `--tokens 200000` |
 | Retries per gate | 3 | fixed |
-| Time for each gate | 5 minutes | fixed |
+| Time for each gate | 5 minutes | `/gate --minutes 20 <command>`, up to 120 |
+
+New tokens are the input, the output and the cache writes. What the conversation already had, and is only sent again, does not count. The subagents of a flow do not count either: a flow has its own limits.
+
+If something is still running in the background when a turn ends, autonomous mode waits for it before running the gates. It waits up to 10 minutes for a command, and until the time limit for a flow. Waiting does not use a round.
 
 The limits are checked between turns. A turn that has begun runs to its end, so usage can go a little over the limit.
 
@@ -128,7 +145,7 @@ At the end of a conversation, `/refine` asks Claude to look for a mistake that r
 ## Safety and cost
 
 - **Gates and the Python steps of a flow run without asking for permission.** That is why only you can start them.
-- **Do not run a flow from a project you do not know without reading its `.claude/flows` folder.** A flow from the project takes precedence over one from the mod with the same name. There is a [planned improvement](https://github.com/alexkads/claude-prime/issues/2) to ask for your confirmation.
+- **A flow that comes from the project only runs after you approve it.** `/flow run` shows its steps, its files and what changed since your last approval, with a button that approves exactly those files and runs the flow. When a file cannot be shown whole, there is no button: read the folder in `.claude/flows` and use `/flow approve <name>`. If any file of the flow changes, it needs your approval again. The approval covers the folder of the flow, not other files of the project that its Python imports.
 - **Autonomous mode and flows spend tokens from your account**, like any conversation. Start with the default limits.
 - **The mod does not collect or send usage data.** It only uses the internet to install, to update and, on the first flow, to download the code it builds.
 
@@ -136,8 +153,10 @@ At the end of a conversation, `/refine` asks Claude to look for a mistake that r
 
 | What you see | What to do |
 | --- | --- |
-| `/prime` does not exist | Open a new session. Check with `claude plugin list` that the mod is enabled. |
+| There is no ◆ Prime line and `/prime` does not exist | Open a new session. Check with `claude plugin list` that the mod is enabled. |
 | "Flows need Rust…" | Install [Rust](https://rustup.rs) and try again. |
+| "…you have not approved its current files" | The flow comes from the project. Read what the card shows and use its button, or read the folder and use `/flow approve <name>`. |
+| "prime works on macOS and Linux, not on Windows." | The scripts of the mod do not run on Windows. |
 | "Say the task… or set an /objective first" | `/autonomous` needs a task on the same line or an active objective. |
 | A flow shows as "paused" | A step failed or a limit ran out. Fix the cause and use `/flow resume`, or give up with `/flow stop`. |
 | A flow shows as "stopped" after you reopen the session | It does not continue in another session. Start it again. |

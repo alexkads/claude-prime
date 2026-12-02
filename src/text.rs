@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use pa_factory::types::{Type, describe, describe_record};
 use pa_factory::{Agent, Contract, Machine, State, Work};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 const NO_VALUE: &str = "(no value)";
 
@@ -128,7 +128,7 @@ pub fn params(machine: &Machine) -> String {
     text
 }
 
-/// The answer to `/flow check`.
+/// What `/flow check` and the approval of a flow show.
 pub fn summary(machine: &Machine) -> String {
     let mut text = format!(
         "{} v{}: {}\n{}\nSteps:",
@@ -138,39 +138,55 @@ pub fn summary(machine: &Machine) -> String {
         params(machine)
     );
     for state in &machine.states {
-        let work = match &state.work {
-            Work::Agent(a) => format!("agent {}", a.model.as_deref().unwrap_or("(default model)")),
-            Work::Python(p) => format!("Python {}:{}", p.file, p.function),
-        };
-        let _ = write!(text, "\n- {}: {work}", state.id);
-        if let Some(each) = &state.foreach {
-            let _ = write!(text, ", one per item of {} (up to {})", each.over, each.max);
-        }
-        let targets: Vec<&str> = match &state.route {
-            Some(route) => route
-                .arms
-                .iter()
-                .map(|(_, target)| target.as_str())
-                .collect(),
-            None => state.next.iter().map(String::as_str).collect(),
-        };
-        if !targets.is_empty() {
-            let separator = if state.route.is_some() {
-                " or "
-            } else {
-                " and "
-            };
-            let _ = write!(text, " → {}", targets.join(separator));
+        let _ = write!(text, "\n- {}: {}", state.id, work(state));
+        let next = next(state);
+        if !next.is_empty() {
+            let _ = write!(text, " → {next}");
         }
     }
-    text.push_str("\nNo problems.");
     text
+}
+
+/// The same steps, for the mod to draw.
+pub fn steps(machine: &Machine) -> Value {
+    machine
+        .states
+        .iter()
+        .map(|state| {
+            json!({
+                "id": state.id,
+                "work": work(state),
+                "python": matches!(state.work, Work::Python(_)),
+                "next": next(state),
+            })
+        })
+        .collect()
+}
+
+fn work(state: &State) -> String {
+    let mut text = match &state.work {
+        Work::Agent(a) => format!("agent {}", a.model.as_deref().unwrap_or("(default model)")),
+        Work::Python(p) => format!("Python {}:{}", p.file, p.function),
+    };
+    if let Some(each) = &state.foreach {
+        let _ = write!(text, ", one per item of {} (up to {})", each.over, each.max);
+    }
+    text
+}
+
+fn next(state: &State) -> String {
+    match &state.route {
+        Some(route) => {
+            let targets: Vec<&str> = route.arms.iter().map(|(_, t)| t.as_str()).collect();
+            targets.join(" or ")
+        }
+        None => state.next.join(" and "),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn a_value_with_braces_is_not_replaced_again() {

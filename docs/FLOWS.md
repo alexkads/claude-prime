@@ -12,6 +12,8 @@ The mod looks in this order, and the first one with that name wins:
 2. `~/.claude/flows/<name>/`, for all your projects;
 3. [`flows/`](../flows), which comes with the mod.
 
+A flow from the project only runs after you approve it. See [Before running someone else's flow](#before-running-someone-elses-flow).
+
 ## A complete example
 
 This flow summarizes each Markdown file in a folder and joins everything in a single text:
@@ -85,10 +87,11 @@ Join these summaries in a short text, without repeating ideas:
 {{summaries}}
 ```
 
-Check it first, then run it:
+Check it first, approve it, then run it:
 
 ```text
 /flow check summarize-texts
+/flow approve summarize-texts
 /flow run summarize-texts folder=docs
 ```
 
@@ -228,3 +231,11 @@ The format is the one of [`pa-factory`](https://github.com/PrimeIntellect-ai/pri
 ## Before running someone else's flow
 
 Python steps run without asking for permission, with the same access you have on the computer. Read the `.py` files first.
+
+That is why a flow in `.claude/flows` of the project asks for your approval. `/flow run` then shows the steps, the files and what changed in each one since the last approval. The button approves exactly the files shown, even if the folder has changed in the meantime: in that case, it asks again.
+
+There is no button when a file cannot be shown whole: a binary, one with invisible or control characters, or more than 60,000 characters in all. Read the folder and use `/flow approve <name>`, which also works before the first run.
+
+The mod keeps a copy of what you approved and compares every file before each run. If one changed, even in a comment, nothing runs until you approve again. Flows in `~/.claude/flows` and the ones that come with the mod do not ask.
+
+The approval covers the folder of the flow. A step can still import other Python files of the project, and those are not compared. They come last in the search, so they cannot take the place of a module of Python itself.
