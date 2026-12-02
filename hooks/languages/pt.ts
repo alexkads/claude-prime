@@ -48,7 +48,7 @@ export const pt: Messages = {
     },
     prime: {
       description: 'Abre o painel com o objetivo, os portões, o modo autônomo e o fluxo',
-      argumentHint: '[reset | language <idioma>]',
+      argumentHint: '[line | reset | language <idioma>]',
     },
   },
 
@@ -193,6 +193,9 @@ export const pt: Messages = {
       `portões: ${passed} de ${total} ${passed === 1 ? 'passou' : 'passaram'}${failed > 0 ? ` (${failed} ${failed === 1 ? 'falhou' : 'falharam'})` : ''}`,
     objective: (s, text) => `objetivo ${objectiveStatus[s]}: ${text}`,
     panel: 'Painel',
+    close: 'Fechar',
+    closed: 'Linha fechada. Para trazer de volta: /prime line',
+    back: 'A linha acima da caixa de mensagem voltou.',
   },
 
   widget: {

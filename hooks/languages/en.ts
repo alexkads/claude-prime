@@ -59,7 +59,7 @@ export const en = {
     },
     prime: {
       description: 'Opens the panel with the objective, gates, autonomous mode and flow',
-      argumentHint: '[reset | language <name>]',
+      argumentHint: '[line | reset | language <name>]',
     },
   },
 
@@ -203,6 +203,9 @@ export const en = {
       `gates ${passed} of ${total} passed${failed > 0 ? ` (${failed} failed)` : ''}`,
     objective: (s: Objective['status'], text: string) => `objective ${objectiveStatus[s]}: ${text}`,
     panel: 'Panel',
+    close: 'Close',
+    closed: 'Line closed. To bring it back: /prime line',
+    back: 'The line above the prompt is back.',
   },
 
   widget: {

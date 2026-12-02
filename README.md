@@ -69,6 +69,7 @@ For a quick task, without an objective:
 | `/flow stop` and `/flow resume` | Stops for good, or continues a paused flow. |
 | `/refine [focus]` | Looks in the conversation for what is worth saving and proposes a small change. |
 | `/prime` | Opens the panel. `/prime reset` clears the Python variables. |
+| `/prime line` | Closes the line above the prompt, or brings it back. |
 | `/prime language [language]` | Says which language the mod speaks, or changes it. |
 
 You are the one who decides: Claude cannot create an objective or a gate, turn on autonomous mode or start a flow on its own.
@@ -77,7 +78,7 @@ The objective command is not called `/goal` because Claude Code already has a co
 
 ## What you see
 
-- **The line above the prompt** says that the mod is on and what it is doing. It has the Panel button and, in autonomous mode, Stop.
+- **The line above the prompt** says that the mod is on and what it is doing. It has the Panel button and, in autonomous mode, Stop. You can close it: it stays closed in the next sessions, until `/prime line`. The rest keeps working, and the panel still has Stop.
 - **The panel** has the objective, the gates with the output of the one that failed, how much of each limit is used and the steps of the flow. From it you run the gates, stop autonomous mode and stop the flow. In the desktop app you can minimize it: it then shows only the essential.
 - **Cards in the conversation**, in autonomous mode: the result of the gates at the end of each turn, and what it is waiting for when something runs in the background. Closing an objective also leaves a card, with the proof of each requirement. They are for you: Claude does not read them, and they spend no tokens. The last 30 stay.
 - **A line under each Python cell** has the last thing it printed, so you do not need to open the cell.

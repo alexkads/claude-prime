@@ -95,6 +95,10 @@ let m: Messages = LANGUAGES.en
 
 /** Where the choice of the person is kept for the next sessions. */
 const LANGUAGE_KEY = 'language'
+const LINE_KEY = 'line'
+
+/** The person closed the line above the prompt. */
+let isLineClosed = false
 
 /** Runs one thing at a time, in the order they were asked for. */
 function inOrder(): <T>(work: () => Promise<T>) => Promise<T> {
@@ -728,6 +732,14 @@ async function chooseLanguage($: EngineInterface, choice: Choice): Promise<strin
   return choice === 'auto' ? m.language.auto(m.name) : m.language.set(m.name)
 }
 
+/** Closes or brings back the line above the prompt, also for the next sessions. */
+async function closeLine($: EngineInterface, isClosed: boolean): Promise<void> {
+  isLineClosed = isClosed
+  $.ui.invalidate('ui.render')
+  // Without the store, it is closed only in this session.
+  await (isClosed ? $.store.set(LINE_KEY, 'closed') : $.store.delete(LINE_KEY)).catch(() => undefined)
+}
+
 async function languageCommand($: EngineInterface, text: string): Promise<string> {
   if (!text) {
     return m.language.current(m.name, CHOICES.join(' | '))
@@ -818,6 +830,7 @@ export const register: Register = on => {
     })
     m = await detectLanguage($)
     await registerCommands($)
+    isLineClosed = (await $.store.get(LINE_KEY).catch(() => undefined)) === 'closed'
     // The line above the prompt may already be on the screen, in English.
     $.ui.invalidate('ui.render')
 
@@ -1166,6 +1179,12 @@ export const register: Register = on => {
       return { text: await languageCommand($, rest.join(' ')) }
     }
 
+    if (action === 'line') {
+      await closeLine($, !isLineClosed)
+
+      return { text: isLineClosed ? m.band.closed : m.band.back }
+    }
+
     if (action === 'reset') {
       await shutDownRepl($, await $.session.id())
 
@@ -1266,7 +1285,7 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (e.props.hasSurvey) {
+    if (e.props.hasSurvey || isLineClosed) {
       return next(e)
     }
 
@@ -1286,6 +1305,15 @@ export const register: Register = on => {
         </Box>
         <Button key="panel" label={m.band.panel} onPress={async () => void (await $.ui.open({ id: PANE, title: 'Prime' }))} />
         {isOn && <Button key="stop" label={m.autonomous.stop} onPress={async () => void (await stop($, m.reasons.asked))} />}
+        <Button
+          key="close"
+          role="dismiss"
+          label={m.band.close}
+          onPress={async () => {
+            await closeLine($, true)
+            $.ui.toast(m.band.closed)
+          }}
+        />
       </Box>
     )
   })

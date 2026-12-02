@@ -974,3 +974,32 @@ test('the tool and /prime language change the language and keep it', async ($, o
   expect((await command($, 'prime', 'language auto')).text).toContain('português do Brasil')
   expect((await command($, 'prime', 'language')).text).toContain('O Prime fala')
 })
+
+test('the line above the prompt closes, stays closed and comes back', async ($, on) => {
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Text', props: {}, children: [] }) as never)
+  const { toasts } = await portuguese($, on, () => passes)
+  const props = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 80, scroll: { offset: 0, bodyRows: 10 }, view: {} }
+  const isThere = async (surface?: (typeof SURFACES)[number]) => {
+    const ui = await draw($, 'AbovePrompt', props, surface)
+    const found = await button(ui, 'close')
+    await ui.unmount()
+
+    return found
+  }
+
+  for (const surface of SURFACES) {
+    expect(await isThere(surface)).toBe(true)
+  }
+
+  const ui = await draw($, 'AbovePrompt', props)
+  await ui.press({ key: 'close' })
+  await ui.unmount()
+  expect(toasts.at(-1)).toContain('/prime line')
+  expect(await isThere()).toBe(false)
+  await $.session.start({ source: 'startup', cwd: '/project' } as never)
+  expect(await isThere()).toBe(false)
+  expect((await command($, 'prime', 'line')).text).toContain('voltou')
+  expect(await isThere()).toBe(true)
+  expect((await command($, 'prime', 'line')).text).toContain('Linha fechada')
+  expect(await isThere()).toBe(false)
+})
