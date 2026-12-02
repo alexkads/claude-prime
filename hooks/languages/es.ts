@@ -136,7 +136,6 @@ export const es: Messages = {
     interrupted: 'el turno fue interrumpido',
     turnError: 'el turno terminó con un error',
     sessionEnded: 'la sesión terminó',
-    sessionRestarted: 'la sesión se reinició',
   },
 
   flow: {
@@ -162,6 +161,7 @@ export const es: Messages = {
     resumed: 'Flujo reanudado.',
     notRunning: 'Ningún flujo está en marcha.',
     notPaused: 'Ningún flujo está en pausa.',
+    interrupted: 'la sesión terminó, /flow resume lo continúa',
     usage:
       'Usa /flow, /flow run <nombre> [parámetros], /flow check <nombre>, /flow approve <nombre>, /flow stop o /flow resume.',
     notStarted: 'Claude Code no inició el subagente',

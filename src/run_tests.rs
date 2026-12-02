@@ -360,6 +360,80 @@ fn fail_fast_and_stop_cancel_what_is_running() {
 }
 
 #[test]
+fn an_interrupted_flow_resumes_only_what_was_missing() {
+    let mut c = Scene::new("max_parallel = 2", LIST);
+    c.python("0.0.1", json!({ "items": ["x", "y", "z"] }));
+    c.agent("1.0.1", json!({ "score": "A", "weight": 1 }));
+    // Part of a delivery does not survive: the next subagent delivers everything.
+    c.deliver("1.1.1", json!({ "score": "old" }));
+    let interrupt = |reason: &str| Event::Interrupt {
+        reason: reason.into(),
+    };
+    c.event(interrupt("the session ended"));
+    assert_eq!((c.status(), c.r["notice"].is_null()), ("paused", true));
+    assert_eq!(c.r["deadline"], Value::Null);
+    assert_eq!(
+        c.actions,
+        [
+            json!({ "type": "cancel", "agent": "ag-1.1.1" }),
+            json!({ "type": "cancel", "agent": "ag-1.2.1" })
+        ]
+    );
+    assert_eq!(
+        c.r["view"]["steps"][1],
+        json!({ "id": "each", "progress": "queued", "times": 1, "done": 1, "items": 3 })
+    );
+    // The session that opens says it again: the first reason stays and nothing starts.
+    c.event(interrupt("the session restarted"));
+    assert_eq!(c.r["view"]["reason"], "the session ended");
+    assert_eq!(c.actions, [] as [Value; 0]);
+
+    // What the old subagents still say does not count.
+    assert!(c.deliver("1.1.1", json!({ "score": "late" })).is_some());
+    c.end("1.2.1", "aborted");
+    c.event(Event::Resume);
+    assert_eq!(c.keys(), ["1.1.2", "1.2.2"]);
+    assert_eq!(
+        c.deliver("1.1.2", json!({ "weight": 2 })),
+        Some("Saved. Still to deliver: score.".into())
+    );
+    c.agent("1.1.2", json!({ "score": "B" }));
+    c.agent("1.2.2", json!({ "score": "C", "weight": 3 }));
+    assert!(
+        c.actions[0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("A\n\nB\n\nC")
+    );
+    c.agent("2.0.1", json!({ "text": "end" }));
+    assert_eq!(c.status(), "completed");
+    c.event(interrupt("the session ended"));
+    assert_eq!(c.status(), "completed");
+    assert!(c.r["rejection"].is_string());
+}
+
+#[test]
+fn an_interrupted_python_step_runs_again_and_a_failure_keeps_its_reason() {
+    let mut c = Scene::new("", LIST);
+    c.event(Event::Interrupt {
+        reason: "the session ended".into(),
+    });
+    assert_eq!(c.r["view"]["steps"][0]["progress"], "queued");
+    c.python("0.0.1", json!({ "items": ["late"] }));
+    assert_eq!((c.status(), c.keys().len()), ("paused", 0));
+    c.event(Event::Resume);
+    assert_eq!(c.keys(), ["0.0.2"]);
+    c.python("0.0.2", json!({ "items": ["x", "y"] }));
+    c.end("1.0.1", "crashed");
+    c.event(Event::Interrupt {
+        reason: "the session ended".into(),
+    });
+    assert_eq!(c.r["view"]["reason"], "each: crashed");
+    c.event(Event::Resume);
+    assert_eq!(c.keys(), ["1.0.2", "1.1.2"]);
+}
+
+#[test]
 fn limits_pause_and_resume_grants_another_quota() {
     let mut c = Scene::new("max_children = 1", LIST);
     c.python("0.0.1", json!({ "items": ["x", "y"] }));

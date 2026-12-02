@@ -218,9 +218,15 @@ The limits of the whole flow live in `[run]`:
 
 A Python step has 60 seconds by default and 9 minutes at most. When a limit of the flow runs out, the flow pauses, and `/flow resume` gives it another quota.
 
+## When the session closes
+
+The flow pauses, and nothing runs by itself when you open the session again. `/flow resume` then continues: the steps and items that had finished keep their outputs, and the ones that were running start over, without counting as a failure. A step that changes files can therefore find what its first attempt left.
+
+`/flow stop` and the Stop button are final: a stopped flow does not continue.
+
 ## What does not work here
 
-The format is the one of [`pa-factory`](https://github.com/PrimeIntellect-ai/prime-agent/tree/e955fba0803be8450ade01644e3d8082052ae763/crates/pa-factory), from Prime Agent, but not everything it has exists in this mod:
+The format is the one of [`pa-factory`](../vendor/prime-agent/crates/pa-factory), from [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent), but not everything it has exists in this mod:
 
 - `resident` and `thinking`;
 - flows in `MACHINE.md`;

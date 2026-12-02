@@ -1,0 +1,43 @@
+# The checks of every pull request, run by Raven Pennyworth (https://github.com/alexkads/RavenRS) on a Linux
+# machine with Rust, Python and Claude Code. To run them by hand, see docs/DEVELOPMENT.md.
+
+[pipeline]
+timeout = "30m"
+keep = 20
+agent = { label = "linux" }
+
+[environment]
+CARGO_TERM_COLOR = "never"
+CARGO_BUILD_JOBS = "2"
+CARGO_INCREMENTAL = "0"
+
+[[parameters]]
+name = "REAL_SESSION"
+type = "bool"
+default = false
+description = "Also runs the flows in a real Claude Code session, which spends tokens of the account logged in"
+
+[[stages]]
+name = "Rust"
+nice = 10
+steps = [
+  "cargo fmt --check",
+  "cargo clippy --workspace --all-targets --locked -- -D warnings",
+  "cargo test --workspace --locked",
+]
+
+[[stages]]
+name = "Python"
+steps = ["python3 tests/test_scripts.py"]
+
+[[stages]]
+name = "Mod"
+steps = [
+  "claude plugin validate .",
+  "claude plugin test .",
+]
+
+[[stages]]
+name = "Real session"
+when = { parameter = "REAL_SESSION" }
+steps = ["python3 tests/real_session.py"]

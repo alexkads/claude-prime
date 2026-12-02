@@ -506,6 +506,9 @@ type StepResult = {
 
 let deadline: Timer | undefined
 
+/** The flow this session had when it closed is back in place, if there was one. */
+let recovered = Promise.resolve()
+
 async function program<T>($: EngineInterface, request: Record<string, unknown>): Promise<T> {
   const r = await python<T & { error?: string }>($, ['flow.py'], { ...request, language: m.code }, 600)
 
@@ -611,6 +614,43 @@ async function stopFlow($: EngineInterface, reason: string): Promise<boolean> {
   return (await notifyFlow($, f.run, { type: 'stop', reason })).rejection === null
 }
 
+/**
+ * The session ends or opens again: its subagents and steps no longer exist, and the flow waits for
+ * `/flow resume`. It says nothing in the conversation, where it would start a turn by itself.
+ */
+async function interruptFlow($: EngineInterface): Promise<void> {
+  const f = await read($, flow)
+
+  if (isActive(f)) {
+    await notifyFlow($, f.run, { type: 'interrupt', reason: m.flow.interrupted })
+    await update($, flow, x => (x?.run === f.run ? { ...x, agents: [] } : x))
+  }
+}
+
+/** Opened again, the session is another process, which starts without the values of the one before. */
+async function recoverFlow($: EngineInterface): Promise<void> {
+  if (await read($, flow)) {
+    return interruptFlow($)
+  }
+
+  // Only Python: the Rust program may not be there yet, and most sessions never use a flow.
+  const { run } = await python<{ run?: string | null }>(
+    $,
+    ['flow.py'],
+    { op: 'unfinished', session: await $.session.id(), language: m.code },
+    30,
+  )
+
+  if (run) {
+    const { view } = await program<StepResult>($, {
+      op: 'event',
+      run,
+      event: { type: 'interrupt', reason: m.flow.interrupted },
+    })
+    await update($, flow, f => f ?? { run, agents: [], view })
+  }
+}
+
 async function runFlow($: EngineInterface, text: string): Promise<string> {
   const current = await read($, flow)
 
@@ -621,7 +661,7 @@ async function runFlow($: EngineInterface, text: string): Promise<string> {
   const r = await program<
     | (StepResult & { refusal?: undefined; run: string; source: string })
     | { refusal: Omit<Approval, 'request' | 'answer' | 'approved'> & { text: string } }
-  >($, { op: 'start', text, cwd: await $.session.cwd() })
+  >($, { op: 'start', text, session: await $.session.id(), cwd: await $.session.cwd() })
 
   if (r.refusal) {
     const { text: refusal, ...shown } = r.refusal
@@ -835,8 +875,8 @@ export const register: Register = on => {
     $.ui.invalidate('ui.render')
 
     await update($, running, () => null)
-    // The subagents and steps from before no longer exist in this session.
-    detach($, stopFlow($, m.reasons.sessionRestarted))
+    recovered = recoverFlow($)
+    detach($, recovered)
 
     return next(e)
   })
@@ -966,6 +1006,7 @@ export const register: Register = on => {
   on('command.run', { command: 'flow' }, async ($, e) => {
     const [action = '', ...rest] = e.args.trim().split(/\s+/)
     const text = e.args.trim().slice(action.length).trim()
+    await recovered.catch(() => undefined)
 
     try {
       if (!action) {
@@ -1278,7 +1319,7 @@ export const register: Register = on => {
     await Promise.allSettled([
       shutDownRepl($, e.sessionId),
       stop($, m.reasons.sessionEnded),
-      stopFlow($, m.reasons.sessionEnded),
+      interruptFlow($),
     ])
 
     return next(e)

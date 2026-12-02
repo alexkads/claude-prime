@@ -22,13 +22,19 @@ The Rust program calls no model and does not stay running: it receives an event 
 | [`scripts/kernel.py`](../scripts/kernel.py) | The persistent Python: one process per session and per subagent, which ends together with Claude Code |
 | [`scripts/repl.py`](../scripts/repl.py) | Opens, uses and closes that Python |
 | [`scripts/gate.py`](../scripts/gate.py) | Runs a gate, and skips it if it passed and the files have not changed |
-| [`scripts/flow.py`](../scripts/flow.py) | Builds the program on first use and passes the requests on |
+| [`scripts/flow.py`](../scripts/flow.py) | Downloads the program on first use, or builds it, and passes the requests on. It also finds the flow of a session that was opened again |
 | [`scripts/step.py`](../scripts/step.py) | Runs a Python step in its own process, with a time limit |
 | [`scripts/messages.py`](../scripts/messages.py) | What the scripts say to the user, in each language |
+| [`scripts/build_programs.py`](../scripts/build_programs.py) | Builds the program for each system and writes `programs.json` |
+| [`programs.json`](../programs.json) | The release that has the programs, the code they came from and the SHA-256 of each one |
 | [`src/`](../src) | The flow runner, on top of `pa-factory` |
+| [`vendor/`](../vendor/prime-agent) | The copy of `pa-factory`, from Prime Agent, and what we changed in it |
 | [`src/approval.rs`](../src/approval.rs) | Keeps a copy of each approved flow of a project and compares it before a run |
 | [`src/language.rs`](../src/language.rs) | `say!`, which picks the text in the language of the request |
 | [`flows/`](../flows) | The flows that come with the mod |
+| [`.rpw.toml`](../.rpw.toml) | The checks of each pull request |
+
+The state of Claude Code lives as long as its process. When a session opens again it is another process, so each run keeps the id of its session, in the file `session` next to `state.json`, and the mod looks for it when it starts.
 
 The model gets four tools: `mcp__prime__python`, `mcp__prime__objective` (view and complete the objective), `mcp__prime__language` (change the language of the mod, when the user asks) and `mcp__prime__deliver`, which only works for the subagent of a flow.
 
@@ -70,7 +76,15 @@ Claude Code generates the types in `.claude-plugin/types/` when it loads the mod
 The tests, at the root of the repository:
 
 ```bash
-cargo test
+cargo fmt --check
+```
+
+```bash
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+```bash
+cargo test --workspace --locked
 ```
 
 ```bash
@@ -85,14 +99,29 @@ claude plugin test .
 claude plugin validate .
 ```
 
-The project does not use GitHub Actions: run all of this on your machine before opening a pull request, with `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings`.
+Run all of this before opening a pull request. The project does not use GitHub Actions: [Raven Pennyworth](https://github.com/alexkads/RavenRS/tree/main/tools/raven-pennyworth) runs the same checks, from `.rpw.toml`, on a machine of the maintainer, and puts the result in the pull request. It does not run pull requests that come from a fork: the maintainer runs those by hand, after reading them.
 
-`claude plugin test` does not start real subagents and does not draw on a real screen. After changing the flows, run one in a real session. After changing what the mod draws, look at it in the terminal and in the app.
+`claude plugin test` does not start real subagents. After changing the flows, the mod or the way they talk, run the flows in a real session:
+
+```bash
+python3 tests/real_session.py
+```
+
+It opens Claude Code with the code of this folder and checks a whole flow, `/flow stop`, a failure with `/flow resume`, and a session that closes halfway and opens again. It takes about a minute, needs `claude` logged in and **spends tokens of your account** (Haiku, few). That is why it only runs when someone asks. For one case, say its name: `python3 tests/real_session.py reopen`.
+
+No test draws on a real screen. After changing what the mod draws, look at it in the terminal and in the app.
 
 ## Publishing a version
 
-1. Raise the `version` in `.claude-plugin/plugin.json` and in `Cargo.toml`.
-2. Push to `main`.
-3. Update the installed mod with the commands in the [README](../README.md#update-and-remove).
+1. Raise the `version` in `.claude-plugin/plugin.json` and in `Cargo.toml`, and run `cargo check` to update `Cargo.lock`.
+2. If any file of Rust, `Cargo.toml` or `Cargo.lock` changed since the last version, the new version included, build the programs on a Mac and commit `programs.json`:
 
-The Rust program is rebuilt by itself when `Cargo.toml`, `Cargo.lock` or `src/` change.
+   ```bash
+   python3 scripts/build_programs.py v<version> <folder for the programs>
+   ```
+
+3. Merge into `main`.
+4. Publish the programs right away: `gh release create v<version> <folder>/prime-flow-*`.
+5. Update the installed mod with the commands in the [README](../README.md#update-and-remove), and run `/flow`.
+
+The mod only downloads a program built from exactly its own code. With other code, or without the release, it builds the program with Rust.

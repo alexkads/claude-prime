@@ -11,6 +11,66 @@ const USER = { kind: 'sdk' } as const
 const SCREEN = { isFullscreen: false, columns: 100 }
 
 /** The engine beneath the mod: `respond` plays the Python scripts. */
+test('a flow waits for /flow resume when the session ends or opens again', async ($, on) => {
+  const events: Record<string, unknown>[] = []
+  let status = 'running'
+  const { sent, clock } = engine(on, c => {
+    if (c.request.op === 'start') {
+      return { ...answer('running'), run: '/data/1' }
+    }
+
+    const event = c.request.event as { type: string }
+
+    if (event.type !== undefined) {
+      events.push(event)
+      status = event.type === 'resume' ? 'running' : 'paused'
+    }
+
+    return answer(status)
+  })
+  mock.store(on)
+  mock.env(on, {})
+  on('settings.read', () => ({ value: {} }) as never)
+  on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
+  await command($, 'flow', 'run sample')
+
+  await $.session.end({ reason: 'other', sessionId: 's1', resume: { sessionId: 's1' } } as never)
+  expect(events).toEqual([{ type: 'interrupt', reason: expect.stringContaining('/flow resume') }])
+  await $.session.start({ source: 'resume', cwd: '/project' } as never)
+  await clock.settle()
+  await clock.advance(1)
+  expect(events.map(e => e.type)).toEqual(['interrupt', 'interrupt'])
+  // Nothing runs by itself in the session that opens.
+  expect(sent).toEqual([])
+
+  expect((await command($, 'flow', 'resume')).text).toContain('retomado')
+  expect(events.at(-1)).toEqual({ type: 'resume' })
+})
+
+test('a session opened again in another process finds its flow', async ($, on) => {
+  const asked: Record<string, unknown>[] = []
+  const { sent, clock } = engine(on, c => {
+    asked.push(c.request)
+
+    return c.request.op === 'unfinished' ? { run: '/data/1' } : answer('paused')
+  })
+  mock.store(on)
+  mock.env(on, {})
+  on('settings.read', () => ({ value: {} }) as never)
+  on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
+
+  await $.session.start({ source: 'resume', cwd: '/project' } as never)
+  expect((await command($, 'flow', 'resume')).text).toContain('retomado')
+  await clock.settle()
+  expect(asked).toEqual([
+    expect.objectContaining({ op: 'unfinished', session: 's1' }),
+    expect.objectContaining({ op: 'event', run: '/data/1', event: expect.objectContaining({ type: 'interrupt' }) }),
+    expect.objectContaining({ op: 'event', run: '/data/1', event: { type: 'resume' } }),
+  ])
+  expect(sent).toEqual([])
+})
+
 function engine(on: On, respond: (c: Call) => unknown, stepUsage: TurnUsage | null = null) {
   const sent: string[] = []
   const calls: Call[] = []

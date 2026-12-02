@@ -148,7 +148,6 @@ export const en = {
     interrupted: 'the turn was interrupted',
     turnError: 'the turn ended with an error',
     sessionEnded: 'the session ended',
-    sessionRestarted: 'the session restarted',
   },
 
   flow: {
@@ -171,6 +170,7 @@ export const en = {
     resumed: 'Flow resumed.',
     notRunning: 'No flow is running.',
     notPaused: 'No flow is paused.',
+    interrupted: 'the session ended, /flow resume continues it',
     usage:
       'Use /flow, /flow run <name> [parameters], /flow check <name>, /flow approve <name>, /flow stop or /flow resume.',
     notStarted: 'Claude Code did not start the subagent',
