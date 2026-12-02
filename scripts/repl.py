@@ -2,19 +2,24 @@
 
   repl.py run       {"session", "agent", "code", "timeout", "parent", "cwd"}
   repl.py wait      {"session", "timeout"}   waits for a bash() to end without the model seeing it
-  repl.py collect   {"session"}   hands over the ready notices and deletes them
+  repl.py collect   {"session"}   hands over the ready notices, deletes them and counts the rest
   repl.py shutdown  {"session"}   closes every REPL of the session
 """
+import json
+import os
+import sys
+
+if os.name == "nt":
+    print(json.dumps({"output": "", "error": "prime works on macOS and Linux, not on Windows."}))
+    sys.exit()
+
 import fcntl
 import glob
 import hashlib
-import json
-import os
 import shutil
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -137,7 +142,15 @@ def collect(request):
             os.unlink(file)
         except FileNotFoundError:
             pass  # the code saw the result at this very moment
-    return {"notices": notices}
+    commands = []
+    for file in sorted(glob.glob(os.path.join(root_of(request), "notice-*.waiting"))):
+        try:
+            with open(file, encoding="utf-8") as f:
+                commands.append(f.read())
+        except FileNotFoundError:
+            pass  # it has just ended
+    pending = len(glob.glob(os.path.join(root_of(request), "notice-*")))
+    return {"notices": notices, "pending": pending, "commands": commands}
 
 
 def run(request):

@@ -4,14 +4,20 @@ stdin:  {"command", "cwd", "timeout", "previous"}  (previous: the fingerprint of
 stdout: {"passed", "code", "output", "fingerprint", "skipped"}
 
 If the workspace has not changed since the previous run, the command does not run again
-("skipped": true): the result would be the same. Outside a Git repository, it always runs.
+("skipped": true). The mod only sends "previous" for a gate that passed. Outside a Git repository, it always runs.
 """
-import hashlib
 import json
 import os
+import sys
+
+if os.name == "nt":
+    print(json.dumps({"skipped": False, "passed": False, "code": None, "fingerprint": None,
+                      "output": "prime works on macOS and Linux, not on Windows."}))
+    sys.exit()
+
+import hashlib
 import signal
 import subprocess
-import sys
 
 MAX_OUTPUT = 6000
 GIT = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"]

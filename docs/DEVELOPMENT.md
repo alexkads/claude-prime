@@ -15,19 +15,29 @@ The Rust program calls no model and does not stay running: it receives an event 
 | File | What it does |
 | --- | --- |
 | [`hooks/register.tsx`](../hooks/register.tsx) | The mod |
+| [`hooks/views.tsx`](../hooks/views.tsx) | What it draws: the panel, the cards and the approval of a flow |
 | [`hooks/rules.ts`](../hooks/rules.ts) | Limits and the texts sent to the model |
 | [`types/index.d.ts`](../types/index.d.ts) | The state kept in the session |
 | [`scripts/kernel.py`](../scripts/kernel.py) | The persistent Python: one process per session and per subagent, which ends together with Claude Code |
 | [`scripts/repl.py`](../scripts/repl.py) | Opens, uses and closes that Python |
-| [`scripts/gate.py`](../scripts/gate.py) | Runs a gate, and skips it if the files have not changed |
+| [`scripts/gate.py`](../scripts/gate.py) | Runs a gate, and skips it if it passed and the files have not changed |
 | [`scripts/flow.py`](../scripts/flow.py) | Builds the program on first use and passes the requests on |
 | [`scripts/step.py`](../scripts/step.py) | Runs a Python step in its own process, with a time limit |
 | [`src/`](../src) | The flow runner, on top of `pa-factory` |
+| [`src/approval.rs`](../src/approval.rs) | Keeps a copy of each approved flow of a project and compares it before a run |
 | [`flows/`](../flows) | The flows that come with the mod |
 
 The model gets three tools: `mcp__prime__python`, `mcp__prime__objective` (view and complete the objective) and `mcp__prime__deliver`, which only works for the subagent of a flow.
 
-A command started with `bash()` in the persistent Python runs in the background. If it ends without the model seeing the result, a notice arrives when the conversation is idle. Subagents do not get that notice.
+A command started with `bash()` in the persistent Python runs in the background. If it ends without the model seeing the result, a notice arrives when the conversation is idle. Subagents do not get that notice, and `bash("command", notify=False)` turns it off, for a server for example.
+
+## Drawing
+
+`hooks/views.tsx` only uses the elements that the terminal, the desktop app, VS Code and mobile all have, so each one paints them its own way. Only the ◆ has a color of its own.
+
+A card in the conversation is a copy of how things were: it goes to `cards` in the state, and the hook on `Placed` draws it by its id. A failure to place one never stops the work.
+
+The approval of a flow takes the place of the output of `/flow run`. The text of that output stays, for where the card is not drawn.
 
 ## Testing a change
 
@@ -53,11 +63,17 @@ python3 tests/test_scripts.py
 claude plugin test .
 ```
 
-`claude plugin test` does not start real subagents. After changing the flows, run one in a real session.
+```bash
+claude plugin validate .
+```
+
+On each pull request, [`tests.yml`](../.github/workflows/tests.yml) runs all of this on Linux and on macOS, with `cargo fmt` and `cargo clippy`.
+
+`claude plugin test` does not start real subagents and does not draw on a real screen. After changing the flows, run one in a real session. After changing what the mod draws, look at it in the terminal and in the app.
 
 ## Publishing a version
 
-1. Raise the `version` in `.claude-plugin/plugin.json`.
+1. Raise the `version` in `.claude-plugin/plugin.json` and in `Cargo.toml`.
 2. Push to `main`.
 3. Update the installed mod with the commands in the [README](../README.md#update-and-remove).
 

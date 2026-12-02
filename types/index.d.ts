@@ -8,11 +8,13 @@ export type Objective = {
 
 export type Gate = {
   command: string
+  /** How long it may run; the default when absent. */
+  minutes?: number
   /** null until it has run. */
   passed: boolean | null
   failures: number
   output: string
-  /** Digest of the workspace in the last run; if it is the same, the gate does not run again. */
+  /** Digest of the workspace in the last run; if it is the same, a gate that passed does not run again. */
   fingerprint: string | null
 }
 
@@ -56,6 +58,37 @@ export type Flow = {
   view: View
 }
 
+/** A row of the mod in the conversation, as things were when it was placed. */
+export type Card = { id: string; body: CardBody }
+
+export type CardBody =
+  | {
+      kind: 'gates'
+      round: number
+      rounds: number
+      gates: { command: string; result: 'passed' | 'failed' | 'not run'; detail: string }[]
+      /** What happened because of the result. */
+      outcome: string
+    }
+  | { kind: 'waiting'; what: string; detail: string }
+  | { kind: 'closed'; objective: string; evidence: Evidence[]; detail: string }
+
+/** A flow of the project that did not run, and what the user sees to decide. */
+export type Approval = {
+  /** The flow and its parameters, to run once approved. */
+  request: string
+  flow: string
+  folder: string
+  /** The copy with exactly the files shown. */
+  shown: string
+  steps: { id: string; work: string; python: boolean; next: string }[]
+  files: { name: string; change: 'new' | 'changed' | 'removed' | 'same'; diff: string }[]
+  /** Files the card cannot show: with any, there is no button to approve. */
+  hidden: string[]
+  /** What came of the buttons; empty while they wait. */
+  answer: string
+}
+
 declare module 'claude-code' {
   interface PluginState {
     prime: {
@@ -63,6 +96,10 @@ declare module 'claude-code' {
       gates: Shaped<Gate[]>
       autonomous: Shaped<Autonomous | null>
       flow: Shaped<Flow | null>
+      /** The command of the gate that is running now. */
+      running: Shaped<string | null>
+      cards: Shaped<Card[]>
+      approval: Shaped<Approval | null>
     }
   }
 }

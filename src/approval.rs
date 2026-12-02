@@ -1,0 +1,126 @@
+//! A flow of a project came with the project, not from the user: it only runs once the user approved
+//! exactly these files. What was approved is kept as a copy, and the run is compared with it.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use pa_factory::Machine;
+use serde_json::{Value, json};
+
+type Files = BTreeMap<PathBuf, Vec<u8>>;
+
+pub fn approve(approved: &Path, machine: &Machine) -> Result<String, String> {
+    save(approved, &machine.dir, &machine.dir)?;
+    Ok(format!(
+        "Approved: {} in {}. If any of its files changes, it needs your approval again.\n{}",
+        machine.name,
+        machine.dir.display(),
+        describe(machine)
+    ))
+}
+
+/// Approves for `folder` the files in `from`: the folder itself, or the copy the user was shown.
+pub fn save(approved: &Path, folder: &Path, from: &Path) -> Result<(), String> {
+    let save = || -> io::Result<()> {
+        // Before anything is removed: the copy may be gone, after a day.
+        fs::read_dir(from)?;
+        let target = place(approved, folder)?;
+        if target.exists() {
+            fs::remove_dir_all(&target)?;
+        }
+        copy_dir(from, &target)
+    };
+    save().map_err(|e| format!("could not save the approval: {e}"))
+}
+
+/// None when the user approved exactly the files in `copy`, which is what will run: a change made
+/// after this check does not matter. Otherwise, what the mod shows for the user to decide.
+pub fn refusal(approved: &Path, machine: &Machine, copy: &Path) -> Result<Option<Value>, String> {
+    let compare = || -> io::Result<(PathBuf, bool)> {
+        let saved = place(approved, &machine.dir)?;
+        let same = saved.is_dir() && files(&saved)? == files(copy)?;
+        Ok((saved, same))
+    };
+    let (saved, same) = compare().map_err(|e| format!("could not check the approval: {e}"))?;
+    if same {
+        return Ok(None);
+    }
+    let text = format!(
+        "The flow {name} comes from this project, and you have not approved its current files. Nothing ran.\nFolder: {}\n{}\nRead the folder. If you trust it: /flow approve {name}",
+        machine.dir.display(),
+        describe(machine),
+        name = machine.name,
+    );
+    Ok(Some(json!({
+        "text": text,
+        "flow": machine.name,
+        "folder": machine.dir,
+        "shown": copy,
+        "saved": saved.is_dir().then_some(saved),
+        "steps": crate::text::steps(machine),
+    })))
+}
+
+fn describe(machine: &Machine) -> String {
+    let mut text = crate::text::summary(machine);
+    let python: Vec<String> = files(&machine.dir)
+        .unwrap_or_default()
+        .into_keys()
+        .filter(|p| p.extension().is_some_and(|e| e == "py"))
+        .map(|p| p.display().to_string())
+        .collect();
+    if !python.is_empty() {
+        let _ = write!(
+            text,
+            "\nPython that runs without asking for permission: {}",
+            python.join(", ")
+        );
+    }
+    text
+}
+
+/// One place per folder: the same flow in another project is another approval.
+fn place(approved: &Path, dir: &Path) -> io::Result<PathBuf> {
+    let full = dir.canonicalize()?;
+    Ok(approved.join(full.strip_prefix("/").unwrap_or(&full)))
+}
+
+fn files(dir: &Path) -> io::Result<Files> {
+    let mut found = Files::new();
+    collect(dir, Path::new(""), &mut found)?;
+    Ok(found)
+}
+
+fn collect(dir: &Path, inside: &Path, found: &mut Files) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = inside.join(entry.file_name());
+        if entry.path().is_dir() {
+            if entry.file_name() != "__pycache__" {
+                collect(&entry.path(), &name, found)?;
+            }
+        } else {
+            found.insert(name, fs::read(entry.path())?);
+        }
+    }
+    Ok(())
+}
+
+pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            if entry.file_name() != "__pycache__" {
+                copy_dir(&entry.path(), &target)?;
+            }
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}

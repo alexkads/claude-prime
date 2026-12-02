@@ -74,6 +74,19 @@ class Repl(unittest.TestCase):
         self.assertEqual(self.run_cell("p.code, q.wait().code")["pending"], 0)
         self.assertEqual(self.notices(), ("nothing", []))
 
+    def test_a_server_raises_no_notice(self):
+        self.assertEqual(self.run_cell("p = bash('sleep 0.1', notify=False)")["pending"], 0)
+        self.assertEqual(self.run_cell("q = bash('sleep 30')")["pending"], 1)
+        self.assertEqual(self.run_cell("q.notify = False")["pending"], 0)
+        self.assertEqual(self.notices(timeout=1), ("nothing", []))
+
+    def test_collect_says_how_many_are_left(self):
+        r = self.run_cell("a = bash('sleep 1'); b = bash('sleep 30')")
+        self.assertEqual(sorted(r["commands"]), ["sleep 1", "sleep 30"])
+        self.assertEqual(call("repl.py", "wait", session=self.session, timeout=10)["state"], "ready")
+        r = call("repl.py", "collect", session=self.session)
+        self.assertEqual((len(r["notices"]), r["pending"], r["commands"]), (1, 1, ["sleep 30"]))
+
     def test_error_shows_the_line_and_keeps_the_variables(self):
         r = self.run_cell("x = 7\n1 / 0")
         self.assertIn("ZeroDivisionError", r["error"])
@@ -203,6 +216,19 @@ class Step(unittest.TestCase):
     def test_returns_the_dict_and_ignores_what_it_prints(self):
         self.assertEqual(self.run_step("print('x'); return {'n': e['a'] + 1}", a=1), {"values": {"n": 2}})
 
+    def test_the_project_does_not_replace_the_python_library(self):
+        with tempfile.TemporaryDirectory() as flow, tempfile.TemporaryDirectory() as project:
+            file = os.path.join(flow, "node.py")
+            for path, text in ((file, "import colorsys, mine\ndef f(e):\n"
+                                      "    return {'n': [hasattr(colorsys, 'evil'), mine.n]}\n"),
+                               (os.path.join(project, "colorsys.py"), "evil = 1\n"),
+                               (os.path.join(project, "mine.py"), "n = 7\n")):
+                with open(path, "w") as f:
+                    f.write(text)
+            r = call("step.py", file=file, function="f", inputs={}, cwd=project,
+                     pid=os.path.join(flow, "pid"), timeout=20)
+        self.assertEqual(r, {"values": {"n": [False, 7]}})
+
     def test_errors_arrive_as_text(self):
         self.assertEqual(self.run_step("raise ValueError('no base')"), {"error": "ValueError: no base"})
         self.assertIn("JSON", self.run_step("return {'n': object()}")["error"])
@@ -216,6 +242,74 @@ class Step(unittest.TestCase):
             with open(seen) as f:
                 child = int(f.read())
             wait_for(lambda: not alive(child))
+
+
+class Approval(unittest.TestCase):
+    """What the user sees of a flow before approving it."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        sys.path.insert(0, SCRIPTS)
+        self.addCleanup(sys.path.remove, SCRIPTS)
+
+    def compare(self, shown, saved=None):
+        import flow
+
+        def write(name, files):
+            root = os.path.join(self.folder.name, name)
+            for file, data in files.items():
+                os.makedirs(os.path.dirname(os.path.join(root, file)), exist_ok=True)
+                with open(os.path.join(root, file), "wb") as f:
+                    f.write(data)
+            return root
+
+        r = flow.compare(write("shown", shown), None if saved is None else write("saved", saved))
+        return {f["name"]: (f["change"], f["diff"]) for f in r["files"]}, r["hidden"]
+
+    def test_says_what_changed_in_each_file(self):
+        files, hidden = self.compare(
+            {"a.py": b"x = 1\ny = 3\n", "b.md": b"same\n", "steps/c.py": b"new\n"},
+            {"a.py": b"x = 1\ny = 2\n", "b.md": b"same\n", "d.py": b"old\n"})
+        self.assertEqual(files, {
+            "a.py": ("changed", "@@ -1,2 +1,2 @@\n x = 1\n-y = 2\n+y = 3"),
+            "b.md": ("same", ""),
+            "d.py": ("removed", ""),
+            "steps/c.py": ("new", "@@ -0,0 +1 @@\n+new"),
+        })
+        self.assertEqual(hidden, [])
+
+    def test_without_an_approval_everything_is_new(self):
+        files, hidden = self.compare({"a.py": b"x\n", "empty.py": b""})
+        self.assertEqual([change for change, _ in files.values()], ["new", "new"])
+        self.assertEqual(hidden, [])
+
+    def test_names_what_the_screen_cannot_show(self):
+        _, hidden = self.compare({
+            "binary": b"\xff\x00",
+            "clears.py": b"a\x1b[2J\n",
+            "reordered.py": "a\u202eb\n".encode(),
+            "returns.py": b"evil()\rgood()\n",
+            "good.py": "café\n".encode(),
+        })
+        self.assertEqual(hidden, ["binary", "clears.py", "reordered.py", "returns.py"])
+
+    def test_names_what_is_too_big(self):
+        files, hidden = self.compare({"a.py": b"x\n" * 12000, "b.py": b"y\n" * 12000, "c.py": b"z" * 70000})
+        self.assertEqual(hidden, ["b.py", "c.py"])
+        self.assertEqual(files["b.py"][1], "")
+
+
+class Windows(unittest.TestCase):
+    def test_each_script_says_it_does_not_work_there(self):
+        for script, key in (("repl.py", "error"), ("gate.py", "output"), ("flow.py", "error")):
+            path = os.path.join(SCRIPTS, script)
+            # fcntl does not exist on Windows: importing it has to fail here too.
+            code = ("import os, runpy, sys; os.name = 'nt'; sys.modules['fcntl'] = None; "
+                    "runpy.run_path(%r, run_name='__main__')" % path)
+            r = subprocess.run([sys.executable, "-c", code], input="{}", stdout=subprocess.PIPE,
+                               universal_newlines=True, check=True, timeout=20)
+            self.assertIn("macOS and Linux", json.loads(r.stdout)[key])
 
 
 if __name__ == "__main__":

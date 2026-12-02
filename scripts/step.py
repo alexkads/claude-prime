@@ -15,7 +15,9 @@ def function(request):
     output = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)
     file = Path(request["file"])
-    sys.path[0:1] = [str(file.parent), request["cwd"]]
+    # The project comes last: a json.py of the project must not replace the one of Python.
+    sys.path[0] = str(file.parent)
+    sys.path.append(request["cwd"])
     try:
         result = {"values": getattr(__import__(file.stem), request["function"])(request["inputs"])}
         text = json.dumps(result, allow_nan=False)
