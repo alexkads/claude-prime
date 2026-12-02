@@ -21,7 +21,7 @@ description = "Also runs the flows in a real Claude Code session, which spends t
 name = "Rust"
 nice = 10
 steps = [
-  "cargo fmt --check",
+  "cargo fmt --all --check",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
   "cargo test --workspace --locked",
 ]

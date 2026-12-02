@@ -100,7 +100,7 @@ impl Scene {
             format!("format = 1\nname = \"test\"\nversion = 1\ndescription = \"t\"\n[run]\n{run}\n{states}"),
         )
         .unwrap();
-        let machine = pa_factory::load_machine_dir(&flow)
+        let machine = prime_format::load_machine_dir(&flow)
             .unwrap_or_else(|p| panic!("{}", crate::library::join(&p)));
         let (run, r) = Run::start(&machine, &dir, Map::new(), &dir, 0);
         let mut scene = Self {

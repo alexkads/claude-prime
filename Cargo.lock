@@ -100,22 +100,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "pa-factory"
-version = "0.10.7"
+name = "prime-flow"
+version = "0.8.0"
+dependencies = [
+ "prime-format",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "prime-format"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
  "tempfile",
  "toml",
-]
-
-[[package]]
-name = "prime-flow"
-version = "0.8.0"
-dependencies = [
- "pa-factory",
- "serde",
- "serde_json",
 ]
 
 [[package]]

@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pa_factory::types::Type;
-use pa_factory::{Contract, FailurePolicy, Machine, State, Work};
+use prime_format::types::Type;
+use prime_format::{Contract, FailurePolicy, Machine, State, Work};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 

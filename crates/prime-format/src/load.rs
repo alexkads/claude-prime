@@ -3,7 +3,7 @@
 //! Loading parses `machine.toml`, reads every file it names, and checks each
 //! state on its own. [`crate::graph`] then checks how the states fit
 //! together. Both collect every problem instead of stopping at the first,
-//! so one `factory validate` run lists everything to fix.
+//! so one check lists everything to fix.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
@@ -17,20 +17,20 @@ use crate::limits::{
     FOREACH_MAX, MAX_CHILDREN, MAX_ENTRIES, MAX_PARALLEL, MAX_RETRIES, MAX_STATES, MAX_TRANSITIONS,
 };
 use crate::machine::{
-    Agent, Diagnostic, FailurePolicy, Foreach, Input, Machine, Output, Param, PythonCall, Route,
-    Rubric, RubricRule, RunSettings, State, Work, FORMAT_VERSION,
+    Agent, Diagnostic, FORMAT_VERSION, FailurePolicy, Foreach, Input, Machine, Output, Param,
+    PythonCall, Route, Rubric, RubricRule, RunSettings, State, Work,
 };
-use crate::types::{self, parse_slot, parse_type, record_names, Records, Slot, Type};
+use crate::types::{self, Records, Slot, Type, parse_slot, parse_type, record_names};
 
 pub const MACHINE_FILE: &str = "machine.toml";
-pub const CONTEXT_FILE: &str = "prompts/_context.md";
+pub(crate) const CONTEXT_FILE: &str = "prompts/_context.md";
 
 const LABEL_MAX_CHARS: usize = 64;
 const SEVERITIES: [&str; 4] = ["blocker", "major", "minor", "nit"];
 
 /// Entries of a TOML table in the order the file wrote them.
 ///
-/// The workspace's `toml` keeps tables sorted, so order comes from the
+/// `toml` keeps tables sorted, so order comes from the
 /// keys' spans.
 type Ordered<V> = BTreeMap<Spanned<String>, V>;
 
@@ -51,7 +51,6 @@ struct RawMachine {
     name: String,
     version: i64,
     description: String,
-    author: Option<String>,
     #[serde(default)]
     params: Ordered<RawParam>,
     #[serde(default)]
@@ -87,7 +86,6 @@ struct RawRun {
 #[serde(deny_unknown_fields)]
 struct RawRole {
     model: String,
-    thinking: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -111,8 +109,6 @@ struct RawState {
     budget: Option<String>,
     failure_policy: Option<String>,
     foreach: Option<RawForeach>,
-    #[serde(default)]
-    resident: bool,
 }
 
 #[derive(Deserialize)]
@@ -121,7 +117,6 @@ struct RawAgent {
     prompt: String,
     role: Option<String>,
     model: Option<String>,
-    thinking: Option<String>,
     name: Option<String>,
     rubric: Option<String>,
 }
@@ -192,7 +187,7 @@ fn parse_machine(dir: &Path, text: &str) -> Result<Machine, Vec<Diagnostic>> {
                 MACHINE_FILE,
                 "format",
                 format!(
-                    "format {newer} is newer than this Prime Agent reads (format {FORMAT_VERSION}); update Prime Agent"
+                    "format {newer} is newer than this version reads (format {FORMAT_VERSION}); update the mod"
                 ),
             )]);
         }
@@ -286,7 +281,6 @@ fn build_machine(dir: &Path, raw: RawMachine, problems: &mut Vec<Diagnostic>) ->
         name: raw.name,
         version,
         description: raw.description,
-        author: raw.author,
         params,
         run,
         records,
@@ -295,16 +289,16 @@ fn build_machine(dir: &Path, raw: RawMachine, problems: &mut Vec<Diagnostic>) ->
     }
 }
 
-pub(crate) fn is_machine_name(text: &str) -> bool {
-    crate::library::machine_name_errors(text).is_empty()
+/// The words of a name are joined by hyphens, and it does not end in one.
+fn is_machine_name(text: &str) -> bool {
+    is_state_id(text) && !text.ends_with('-')
 }
 
-pub(crate) fn is_state_id(text: &str) -> bool {
+fn is_state_id(text: &str) -> bool {
     text.len() <= 64 && types::is_word(text) && !text.contains('_')
 }
 
-/// Python's lowercase keywords: an output name is an `rlm.factory.emit`
-/// keyword argument, so it cannot be one of these.
+/// Python's lowercase keywords. An output name is a name a Python step can use as a variable.
 const PYTHON_KEYWORDS: [&str; 32] = [
     "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
     "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
@@ -392,9 +386,9 @@ fn is_builtin_type_name(name: &str) -> bool {
 }
 
 /// The value path of a `file` inside a list or a record field of `ty`
-/// (`report[]`, `report.findings[].at`), or `None`. The emit copies only a
-/// top-level `file` port, so a nested one would reach later states as the
-/// child's own path.
+/// (`report[]`, `report.findings[].at`), or `None`. Only an output of type `file`
+/// is copied on delivery, so a nested one would reach later steps as the path
+/// of the subagent that wrote it.
 fn nested_file(
     ty: &Type,
     records: &Records,
@@ -482,7 +476,7 @@ fn build_params(
     params
 }
 
-pub(crate) fn toml_to_json(value: toml::Value) -> Value {
+fn toml_to_json(value: toml::Value) -> Value {
     match value {
         toml::Value::String(text) => Value::String(text),
         toml::Value::Integer(number) => Value::from(number),
@@ -591,17 +585,15 @@ fn read_text_file(
     // (`prompts/a.md -> /tmp/secret`), which would put outside content into
     // a child prompt. An existing file must canonicalize under the machine
     // dir; a missing one falls through to the read below, which reports it.
-    if let (Ok(dir_canonical), Ok(full_canonical)) = (dir.canonicalize(), full.canonicalize()) {
-        if !full_canonical.starts_with(&dir_canonical) {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                at,
-                format!(
-                    "{relative:?} escapes the machine directory (a symlink pointing outside it)"
-                ),
-            ));
-            return None;
-        }
+    if let (Ok(dir_canonical), Ok(full_canonical)) = (dir.canonicalize(), full.canonicalize())
+        && !full_canonical.starts_with(&dir_canonical)
+    {
+        problems.push(Diagnostic::new(
+            MACHINE_FILE,
+            at,
+            format!("{relative:?} escapes the machine directory (a symlink pointing outside it)"),
+        ));
+        return None;
     }
     match std::fs::read(&full) {
         Ok(bytes) => match String::from_utf8(bytes) {
@@ -738,7 +730,7 @@ fn build_state(
             problems.push(Diagnostic::new(
                 MACHINE_FILE,
                 &key,
-                "output names are lowercase identifiers (a-z, 0-9, _) and not Python keywords: the child emits each one as a keyword argument",
+                "output names are lowercase identifiers (a-z, 0-9, _) and not Python keywords",
             ));
             continue;
         }
@@ -754,13 +746,17 @@ fn build_state(
                         format!("unknown type {missing:?}; declare it under [types.{missing}]"),
                     ));
                 } else if slot.optional {
-                    problems.push(Diagnostic::new(MACHINE_FILE, &key, "optional outputs are not supported yet; every output is required, and the child must emit each one"));
+                    problems.push(Diagnostic::new(
+                        MACHINE_FILE,
+                        &key,
+                        "optional outputs are not supported yet; every output is required",
+                    ));
                 } else if let Some(path) =
                     nested_file(&slot.ty, records, name.clone(), false, &mut BTreeSet::new())
                 {
-                    problems.push(Diagnostic::new(MACHINE_FILE, &key, format!("file ports inside a list or a record are not supported yet ({path}); declare each file as a top-level output, which the emit copies")));
+                    problems.push(Diagnostic::new(MACHINE_FILE, &key, format!("file ports inside a list or a record are not supported yet ({path}); declare each file as an output of its own, which is copied on delivery")));
                 } else if matches!(&work, Some(Work::Python(_))) && slot.ty == Type::File {
-                    problems.push(Diagnostic::new(MACHINE_FILE, &key, "a python state cannot return a file output; a file port needs an agent state's `rlm.factory.emit`, which copies it beside the session"));
+                    problems.push(Diagnostic::new(MACHINE_FILE, &key, "a python state cannot return a file output; only the files a subagent delivers are copied"));
                 } else {
                     outputs.push(Output { name, slot });
                 }
@@ -824,7 +820,6 @@ fn build_state(
         budget_ms,
         failure_policy,
         foreach,
-        resident: raw.resident,
     })
 }
 
@@ -836,7 +831,7 @@ fn build_agent(
     problems: &mut Vec<Diagnostic>,
 ) -> Option<Agent> {
     let start = problems.len();
-    let (model, thinking) = match (&raw.role, raw.model) {
+    let model = match (&raw.role, raw.model) {
         (Some(role), None) => match roles.get(role) {
             Some(found) if found.model.trim().is_empty() => {
                 problems.push(Diagnostic::new(
@@ -844,12 +839,9 @@ fn build_agent(
                     format!("roles.{role}.model"),
                     "cannot be empty",
                 ));
-                (None, None)
+                None
             }
-            Some(found) => (
-                Some(found.model.clone()),
-                raw.thinking.or_else(|| found.thinking.clone()),
-            ),
+            Some(found) => Some(found.model.clone()),
             None => {
                 let known: Vec<&str> = roles.keys().map(String::as_str).collect();
                 problems.push(Diagnostic::new(
@@ -864,7 +856,7 @@ fn build_agent(
                         }
                     ),
                 ));
-                (None, None)
+                None
             }
         },
         (Some(_), Some(_)) => {
@@ -873,15 +865,11 @@ fn build_agent(
                 format!("{at}.agent"),
                 "name a role or a model, not both",
             ));
-            (None, None)
+            None
         }
-        (None, model) => (model, raw.thinking),
+        (None, model) => model,
     };
-    for (key, value) in [
-        ("model", &model),
-        ("thinking", &thinking),
-        ("name", &raw.name),
-    ] {
+    for (key, value) in [("model", &model), ("name", &raw.name)] {
         if value.as_deref().is_some_and(|text| text.trim().is_empty()) {
             problems.push(Diagnostic::new(
                 MACHINE_FILE,
@@ -890,14 +878,14 @@ fn build_agent(
             ));
         }
     }
-    if let Some(label) = &raw.name {
-        if label.chars().count() > LABEL_MAX_CHARS {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                format!("{at}.agent.name"),
-                format!("at most {LABEL_MAX_CHARS} characters"),
-            ));
-        }
+    if let Some(label) = &raw.name
+        && label.chars().count() > LABEL_MAX_CHARS
+    {
+        problems.push(Diagnostic::new(
+            MACHINE_FILE,
+            format!("{at}.agent.name"),
+            format!("at most {LABEL_MAX_CHARS} characters"),
+        ));
     }
     if Path::new(&raw.prompt)
         .extension()
@@ -927,9 +915,7 @@ fn build_agent(
     (problems.len() == start).then_some(Agent {
         prompt_file: raw.prompt,
         prompt,
-        role: raw.role,
         model,
-        thinking,
         label: raw.name,
         rubric,
     })
@@ -1129,4 +1115,4 @@ pub(crate) fn routed_slot<'a>(
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

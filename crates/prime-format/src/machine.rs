@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::types::{Records, Slot, Type};
 
-/// The format version this build reads and writes (`format = 1`).
+/// The version of the format this build reads (`format = 1`).
 pub const FORMAT_VERSION: i64 = 1;
 
 /// One machine directory after loading and validation.
@@ -17,7 +17,6 @@ pub struct Machine {
     pub name: String,
     pub version: u64,
     pub description: String,
-    pub author: Option<String>,
     pub params: Vec<Param>,
     pub run: RunSettings,
     pub records: Records,
@@ -28,33 +27,6 @@ pub struct Machine {
 }
 
 impl Machine {
-    /// The files a reader inspects for each state, relative to the machine
-    /// dir: an agent state's shared context, prompt, and rubric; a python
-    /// state's module.
-    #[must_use]
-    pub fn state_files(&self) -> Vec<(String, Vec<String>)> {
-        self.states
-            .iter()
-            .map(|state| {
-                let files = match &state.work {
-                    Work::Agent(agent) => {
-                        let mut files = Vec::new();
-                        if self.context.is_some() {
-                            files.push(crate::load::CONTEXT_FILE.to_string());
-                        }
-                        files.push(agent.prompt_file.clone());
-                        if let Some(rubric) = &agent.rubric {
-                            files.push(rubric.file.clone());
-                        }
-                        files
-                    }
-                    Work::Python(call) => vec![call.file.clone()],
-                };
-                (state.id.clone(), files)
-            })
-            .collect()
-    }
-
     #[must_use]
     pub fn state(&self, id: &str) -> Option<&State> {
         self.states.iter().find(|state| state.id == id)
@@ -66,7 +38,7 @@ impl Machine {
     }
 }
 
-/// A value given when a live machine starts.
+/// A value given when the flow starts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
     pub name: String,
@@ -86,7 +58,7 @@ pub struct RunSettings {
     pub failure_policy: Option<FailurePolicy>,
 }
 
-/// What a failed entry does to its live machine.
+/// What a step that failed for good does to the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailurePolicy {
     FailFast,
@@ -96,15 +68,6 @@ pub enum FailurePolicy {
 
 impl FailurePolicy {
     pub(crate) const NAMES: [&'static str; 3] = ["fail_fast", "continue", "escalate"];
-
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::FailFast => "fail_fast",
-            Self::Continue => "continue",
-            Self::Escalate => "escalate",
-        }
-    }
 
     pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
@@ -135,8 +98,6 @@ pub struct State {
     pub budget_ms: Option<u64>,
     pub failure_policy: Option<FailurePolicy>,
     pub foreach: Option<Foreach>,
-    /// Stays alive under the parent session after the live machine ends.
-    pub resident: bool,
 }
 
 impl State {
@@ -164,10 +125,7 @@ pub struct Agent {
     /// The prompt file, relative to the machine dir.
     pub prompt_file: String,
     pub prompt: String,
-    /// The `[roles]` entry the model came from, when one was named.
-    pub role: Option<String>,
     pub model: Option<String>,
-    pub thinking: Option<String>,
     /// The child's label; defaults to the executor's generated one.
     pub label: Option<String>,
     pub rubric: Option<Rubric>,

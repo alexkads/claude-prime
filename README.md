@@ -212,4 +212,4 @@ claude plugin uninstall prime@claude-prime
 
 ## License
 
-[MIT](LICENSE). `pa-factory`, used by the flows, comes from Prime Agent and is also MIT: its copy and its license are in [`vendor/prime-agent`](vendor/prime-agent).
+[MIT](LICENSE). [`prime-format`](crates/prime-format), which reads the flows, began as a copy of `pa-factory`, from Prime Agent, also MIT: its license is in the folder.

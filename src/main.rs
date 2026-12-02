@@ -14,7 +14,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pa_factory::{Level, Machine, load_machine_dir};
+use prime_format::{Level, Machine, load_machine_dir};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
