@@ -85,7 +85,7 @@ claude plugin test .
 claude plugin validate .
 ```
 
-On each pull request, [`tests.yml`](../.github/workflows/tests.yml) runs all of this on Linux and on macOS, with `cargo fmt` and `cargo clippy`.
+The project does not use GitHub Actions: run all of this on your machine before opening a pull request, with `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings`.
 
 `claude plugin test` does not start real subagents and does not draw on a real screen. After changing the flows, run one in a real session. After changing what the mod draws, look at it in the terminal and in the app.
 
