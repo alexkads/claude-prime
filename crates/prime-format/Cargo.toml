@@ -1,9 +1,10 @@
 [package]
-name = "pa-factory"
+name = "prime-format"
+description = "The format of a flow folder: it reads and checks the files, and runs nothing"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The factory machine directory format: loader, type checker, validator, and compiler."
+publish.workspace = true
 
 [dependencies]
 serde.workspace = true

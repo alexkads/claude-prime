@@ -27,8 +27,8 @@ The Rust program calls no model and does not stay running: it receives an event 
 | [`scripts/messages.py`](../scripts/messages.py) | What the scripts say to the user, in each language |
 | [`scripts/build_programs.py`](../scripts/build_programs.py) | Builds the program for each system and writes `programs.json` |
 | [`programs.json`](../programs.json) | The release that has the programs, the code they came from and the SHA-256 of each one |
-| [`src/`](../src) | The flow runner, on top of `pa-factory` |
-| [`vendor/`](../vendor/prime-agent) | The copy of `pa-factory`, from Prime Agent, and what we changed in it |
+| [`src/`](../src) | The flow runner, on top of `prime-format` |
+| [`crates/prime-format`](../crates/prime-format) | The format of a flow: reads the folder and checks every rule before anything runs |
 | [`src/approval.rs`](../src/approval.rs) | Keeps a copy of each approved flow of a project and compares it before a run |
 | [`src/language.rs`](../src/language.rs) | `say!`, which picks the text in the language of the request |
 | [`flows/`](../flows) | The flows that come with the mod |
@@ -76,7 +76,7 @@ Claude Code generates the types in `.claude-plugin/types/` when it loads the mod
 The tests, at the root of the repository:
 
 ```bash
-cargo fmt --check
+cargo fmt --all --check
 ```
 
 ```bash

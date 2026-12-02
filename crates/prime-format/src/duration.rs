@@ -1,7 +1,5 @@
 //! Durations written as words: `90s`, `30m`, `6h`, `1d`, `1h30m`.
 
-use std::fmt::Write as _;
-
 const UNITS: [(char, u64); 4] = [
     ('d', 86_400_000),
     ('h', 3_600_000),
@@ -44,34 +42,14 @@ pub(crate) fn parse_duration_ms(text: &str) -> Result<u64, String> {
     Ok(total)
 }
 
-/// Milliseconds back into words, the largest exact units first.
-#[must_use]
-pub fn format_duration_ms(ms: u64) -> Option<String> {
-    if ms == 0 || !ms.is_multiple_of(1_000) {
-        return None;
-    }
-    let mut rest = ms;
-    let mut out = String::new();
-    for (unit, size) in UNITS {
-        if rest >= size {
-            let _ = write!(out, "{}{unit}", rest / size);
-            rest %= size;
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_formats() {
+    fn parses() {
         assert_eq!(parse_duration_ms("1h30m"), Ok(5_400_000));
         assert_eq!(parse_duration_ms("90s"), Ok(90_000));
-        assert_eq!(format_duration_ms(5_400_000).as_deref(), Some("1h30m"));
-        assert_eq!(format_duration_ms(900_000).as_deref(), Some("15m"));
-        assert_eq!(format_duration_ms(1_500), None);
         for bad in ["", "30", "m", "30m1h", "0s", "1.5h", "30 minutes"] {
             assert!(parse_duration_ms(bad).is_err(), "{bad}");
         }

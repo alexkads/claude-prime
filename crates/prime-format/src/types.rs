@@ -268,7 +268,7 @@ fn check_at(
                     Some(Value::Null) => {
                         return Err(format!(
                             "{field_path}: null is not a value; leave an optional field out"
-                        ))
+                        ));
                     }
                     Some(inner) => check_at(&slot.ty, inner, records, &field_path, depth + 1)?,
                 }

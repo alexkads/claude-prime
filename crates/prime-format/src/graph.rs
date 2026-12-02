@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::load::{routed_slot, CONTEXT_FILE, MACHINE_FILE};
+use crate::load::{CONTEXT_FILE, MACHINE_FILE, routed_slot};
 use crate::machine::{Diagnostic, Machine, State, Work};
 use crate::types::Type;
 
@@ -23,15 +23,14 @@ pub(crate) fn check(machine: &Machine) -> Vec<Diagnostic> {
     }
     let mut labels: BTreeMap<&str, &str> = BTreeMap::new();
     for state in &machine.states {
-        if let Work::Agent(agent) = &state.work {
-            if let Some(label) = &agent.label {
-                if let Some(first) = labels.insert(label, &state.id) {
-                    report(
-                        format!("states.{}.agent.name", state.id),
-                        format!("{label:?} already labels state {first:?}"),
-                    );
-                }
-            }
+        if let Work::Agent(agent) = &state.work
+            && let Some(label) = &agent.label
+            && let Some(first) = labels.insert(label, &state.id)
+        {
+            report(
+                format!("states.{}.agent.name", state.id),
+                format!("{label:?} already labels state {first:?}"),
+            );
         }
     }
     let joins: BTreeMap<&str, &State> = machine
@@ -83,16 +82,6 @@ fn check_inputs(machine: &Machine, state: &State, report: &mut impl FnMut(String
             report(at, format!("{:?} names no state", input.to_string()));
             continue;
         };
-        if source.resident {
-            report(
-                at,
-                format!(
-                    "{} is resident; nothing can read from a resident",
-                    input.state
-                ),
-            );
-            continue;
-        }
         if source.output(&input.port).is_none() {
             let ports: Vec<&str> = source
                 .outputs
@@ -128,22 +117,20 @@ fn check_inputs(machine: &Machine, state: &State, report: &mut impl FnMut(String
 
 fn check_shape(machine: &Machine, state: &State, report: &mut impl FnMut(String, String)) {
     let at = format!("states.{}", state.id);
-    // The executor refuses a state budget past the run's (the run pauses
-    // first), so the loader does too.
-    if let (Some(budget), Some(run)) = (state.budget_ms, machine.run.budget_ms) {
-        if budget > run {
-            report(
-                format!("{at}.budget"),
-                "exceeds the run budget; raise run.budget or lower this one".to_string(),
-            );
-        }
+    // The flow would pause before the step ran out of time.
+    if let (Some(budget), Some(run)) = (state.budget_ms, machine.run.budget_ms)
+        && budget > run
+    {
+        report(
+            format!("{at}.budget"),
+            "exceeds the run budget; raise run.budget or lower this one".to_string(),
+        );
     }
-    let python = matches!(state.work, Work::Python(_));
     if let Some(foreach) = &state.foreach {
-        if python || state.resident {
+        if matches!(state.work, Work::Python(_)) {
             report(
                 format!("{at}.foreach"),
-                "only agent task states can fan out with foreach".to_string(),
+                "only agent states can fan out with foreach".to_string(),
             );
         }
         match state.input(&foreach.over) {
@@ -165,24 +152,6 @@ fn check_shape(machine: &Machine, state: &State, report: &mut impl FnMut(String,
             }
         }
     }
-    if state.resident {
-        if python {
-            report(
-                format!("{at}.resident"),
-                "a python state cannot be resident".to_string(),
-            );
-        }
-        if !state.outputs.is_empty()
-            || !state.next.is_empty()
-            || state.route.is_some()
-            || state.retries.is_some()
-        {
-            report(
-                format!("{at}.resident"),
-                "a resident declares no outputs, next, route, or retries".to_string(),
-            );
-        }
-    }
 }
 
 fn check_edges(
@@ -201,17 +170,17 @@ fn check_edges(
             report(format!("{at}.next"), format!("{target:?} is listed twice"));
         } else if machine.state(target).is_none() {
             report(format!("{at}.next"), format!("{target:?} names no state"));
-        } else if let Some(join) = joins.get(target.as_str()) {
-            if !join.join.contains(&state.id) {
-                report(
-                    format!("{at}.next"),
-                    format!(
-                        "{target} joins {}; add {} to its join list or route elsewhere",
-                        join.join.join(", "),
-                        state.id
-                    ),
-                );
-            }
+        } else if let Some(join) = joins.get(target.as_str())
+            && !join.join.contains(&state.id)
+        {
+            report(
+                format!("{at}.next"),
+                format!(
+                    "{target} joins {}; add {} to its join list or route elsewhere",
+                    join.join.join(", "),
+                    state.id
+                ),
+            );
         }
     }
     if let Some(route) = &state.route {
@@ -222,7 +191,14 @@ fn check_edges(
                     Type::Enum(values) => values.clone(),
                     Type::Bool => vec!["true".to_string(), "false".to_string()],
                     other => {
-                        report(format!("{at}.route"), format!("route on {:?}: a route switches on an enum or bool, not {}; compute the choice in a python state", route.port, crate::types::describe(other)));
+                        report(
+                            format!("{at}.route"),
+                            format!(
+                                "route on {:?}: a route switches on an enum or bool, not {}; compute the choice in a python state",
+                                route.port,
+                                crate::types::describe(other)
+                            ),
+                        );
                         Vec::new()
                     }
                 };
@@ -337,7 +313,7 @@ fn check_reachable(machine: &Machine, report: &mut impl FnMut(String, String)) {
 
 /// The `{{name}}` placeholders in a prompt, and any `{name}` written with
 /// single braces where `{{name}}` was meant.
-pub(crate) fn scan_placeholders(text: &str) -> (Vec<&str>, Vec<&str>) {
+fn scan_placeholders(text: &str) -> (Vec<&str>, Vec<&str>) {
     let mut doubled = Vec::new();
     let mut single = Vec::new();
     let mut rest = text;

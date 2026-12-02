@@ -1,40 +1,40 @@
 [workspace]
-members = ["vendor/prime-agent/crates/pa-factory"]
+members = ["crates/prime-format"]
 
-# What pa-factory takes from the workspace of Prime Agent, where it comes from.
 [workspace.package]
-version = "0.10.7"
-edition = "2021"
+version = "0.8.0"
+edition = "2024"
 license = "MIT"
+publish = false
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 toml = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-[package]
-name = "prime-flow"
-version = "0.8.0"
-edition = "2024"
-description = "Runs the flows of the prime mod: it decides the next step, the mod carries it out"
-license = "MIT"
-publish = false
-
-[dependencies]
-pa-factory = { path = "vendor/prime-agent/crates/pa-factory" }
-serde.workspace = true
-serde_json.workspace = true
-
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
+[workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+
+[package]
+name = "prime-flow"
+description = "Runs the flows of the prime mod: it decides the next step, the mod carries it out"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+prime-format = { path = "crates/prime-format" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
 
 [profile.release]
 strip = true

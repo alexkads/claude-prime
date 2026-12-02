@@ -1,0 +1,27 @@
+//! The format of a flow folder.
+//!
+//! A flow is a folder: `machine.toml` for the steps and how they connect, Markdown prompts, TOML rubrics
+//! and Python files. This crate loads one ([`load_machine_dir`]) and checks every rule before anything
+//! runs, binds the parameters of a run ([`bind_params`]), checks what each step delivers ([`Contract`])
+//! and finds the flows of a list of folders ([`scan_library`]).
+//!
+//! It reads files and nothing else.
+
+mod duration;
+mod emit;
+mod graph;
+mod library;
+mod limits;
+mod load;
+mod machine;
+mod params;
+pub mod types;
+
+pub use emit::Contract;
+pub use library::{Level, Library, LibraryMachine, scan_library};
+pub use load::{MACHINE_FILE, load_machine_dir};
+pub use machine::{
+    Agent, Diagnostic, FailurePolicy, Foreach, Input, Machine, Output, Param, PythonCall, Route,
+    Rubric, RubricRule, RunSettings, State, Work,
+};
+pub use params::bind_params;

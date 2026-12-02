@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use pa_factory::types::{Type, describe, describe_record};
-use pa_factory::{Agent, Contract, Machine, State, Work};
+use prime_format::types::{Type, describe, describe_record};
+use prime_format::{Agent, Contract, Machine, State, Work};
 use serde_json::{Map, Value, json};
 
 use crate::language::say;

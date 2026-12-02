@@ -31,7 +31,7 @@ def version():
     """Changes with the code, not only with the version number."""
     digest = hashlib.sha256()
     files = [ROOT / "Cargo.toml", ROOT / "Cargo.lock"]
-    for folder in ("src", "vendor"):
+    for folder in ("src", "crates"):
         files += [f for f in (ROOT / folder).rglob("*") if f.suffix == ".rs" or f.name == "Cargo.toml"]
     for name, file in sorted((f.relative_to(ROOT).as_posix(), f) for f in files):
         digest.update(name.encode() + b"\0" + file.read_bytes())

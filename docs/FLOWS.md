@@ -226,11 +226,7 @@ The flow pauses, and nothing runs by itself when you open the session again. `/f
 
 ## What does not work here
 
-The format is the one of [`pa-factory`](../vendor/prime-agent/crates/pa-factory), from [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent), but not everything it has exists in this mod:
-
-- `resident` and `thinking`;
-- flows in `MACHINE.md`;
-- models other than Claude.
+The format began as the one of `pa-factory`, from [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent), and has its own path since then. A flow written for Prime Agent may need changes: there is no `resident`, no `thinking`, no `MACHINE.md` and no model other than Claude.
 
 `/flow check` refuses the flow and says what the problem is.
 

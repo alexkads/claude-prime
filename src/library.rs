@@ -1,7 +1,7 @@
 //! Finds the flows, checks that this executor can run them and reads the typed parameters.
 
-use pa_factory::types::Type;
-use pa_factory::{Diagnostic, Level, Machine, MachineKind, Work, compile, scan_library};
+use prime_format::types::Type;
+use prime_format::{Diagnostic, Level, Machine, Work, bind_params, scan_library};
 use serde_json::{Map, Value, json};
 
 use crate::language::say;
@@ -21,7 +21,6 @@ pub fn list(levels: &[Level]) -> Value {
     let found = scan_library(levels);
     let flows: Vec<Value> = found
         .machines()
-        .filter(|m| m.kind == MachineKind::Directory)
         .map(|m| json!({ "name": m.name, "description": m.description, "source": m.source }))
         .collect();
     json!({ "flows": flows, "problems": found.warnings })
@@ -39,14 +38,7 @@ pub fn find(levels: &[Level], name: &str) -> Result<(Machine, String), String> {
     }
     let found = scan_library(levels);
     let flow = found.resolve(name)?;
-    if flow.kind != MachineKind::Directory {
-        return Err(say!(
-            "{name}: the MACHINE.md format does not run here, only a folder with machine.toml",
-            "{name}: o formato MACHINE.md não roda aqui, só uma pasta com machine.toml",
-            "{name}: el formato MACHINE.md no se ejecuta aquí, solo una carpeta con machine.toml"
-        ));
-    }
-    let machine = pa_factory::load_machine_dir(&flow.path).map_err(|problems| join(&problems))?;
+    let machine = prime_format::load_machine_dir(&flow.path).map_err(|problems| join(&problems))?;
     let problems = unsupported(&machine);
     if problems.is_empty() {
         Ok((machine, flow.source.clone()))
@@ -60,22 +52,8 @@ pub fn unsupported(machine: &Machine) -> Vec<String> {
     let mut problems = Vec::new();
     for state in &machine.states {
         let id = &state.id;
-        if state.resident {
-            problems.push(say!(
-                "{id}: resident is not supported",
-                "{id}: resident não é aceito",
-                "{id}: resident no se admite"
-            ));
-        }
         match &state.work {
             Work::Agent(agent) => {
-                if agent.thinking.is_some() {
-                    problems.push(say!(
-                        "{id}: thinking is not supported; Claude Code does not let a mod choose the effort of a subagent",
-                        "{id}: thinking não é aceito; o Claude Code não deixa um mod escolher o esforço de um subagente",
-                        "{id}: thinking no se admite; Claude Code no deja que un mod elija el esfuerzo de un subagente"
-                    ));
-                }
                 if let Some(model) = &agent.model
                     && !model_accepted(model)
                 {
@@ -169,11 +147,5 @@ pub fn read_params(machine: &Machine, text: &str) -> Result<Map<String, Value>, 
             ));
         }
     }
-    // compile checks the types and fills in the defaults.
-    let ready = compile(machine, &values).map_err(|problems| join(&problems))?;
-    Ok(ready
-        .get("params")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default())
+    bind_params(machine, &values).map_err(|problems| join(&problems))
 }

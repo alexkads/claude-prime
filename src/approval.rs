@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use pa_factory::Machine;
+use prime_format::Machine;
 use serde_json::{Value, json};
 
 use crate::language::say;
