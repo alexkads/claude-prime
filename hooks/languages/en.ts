@@ -109,6 +109,14 @@ export const en = {
     noCommand: 'Say the command: /gate --minutes 15 npm test',
   },
 
+  /** When the session opens again in another process. */
+  saved: {
+    back: (objective: boolean, gates: number) =>
+      `Back from before: ${[objective && 'the objective', gates > 0 && count(gates, 'gate')].filter(Boolean).join(' and ')}. Nothing runs until you ask. See it in /prime.`,
+    failed: (error: string) =>
+      `The objective and the gates were not saved: when this session opens again, they may be missing or out of date. ${error}`,
+  },
+
   autonomous: {
     phase,
     title: 'Autonomous mode',

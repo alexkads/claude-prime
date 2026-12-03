@@ -85,6 +85,20 @@ The objective command is not called `/goal` because Claude Code already has a co
 
 Each app paints all this its own way.
 
+## When you open the session again
+
+You closed the app or the terminal, and opened the same conversation with `claude --resume`:
+
+| Comes back | Does not come back |
+| --- | --- |
+| The objective, open, paused or closed, with its proof | Autonomous mode: it is off until you send `/autonomous` |
+| The gates, in order, with their time and whether they passed the last time | The output of a gate that failed, and how many times it had failed |
+| The flow that was running, paused: `/flow resume` continues it | The variables of the persistent Python and the cards in the conversation |
+
+**Nothing runs because you opened the session.** A message says what came back, and `/prime` shows it. A gate only runs with `/gate run`, with the Run button, in autonomous mode, or when Claude asks to close the objective. It then runs for real, even if it had passed and no file has changed. A gate that was running when the session closed comes back as one that has not run.
+
+What you removed stays removed. Another conversation inherits nothing, not even in the same project or after `/clear`. The mod keeps the last 100 conversations that had an objective or gates.
+
 ## Language
 
 The mod speaks English, Brazilian Portuguese and Spanish: the panel, the cards, the buttons, the descriptions of the commands, the answers and the messages it sends to Claude for you. The names of the commands and of their options stay the same.
@@ -107,7 +121,7 @@ It takes `en`, `pt-BR`, `es` and `auto`, which goes back to following Claude Cod
 
 ### Objective
 
-The objective belongs to the session. To close it, Claude has to list each requirement with its proof, and the gates run first. If a gate fails, the objective stays open.
+The objective belongs to the session, and [comes back with it](#when-you-open-the-session-again). To close it, Claude has to list each requirement with its proof, and the gates run first. If a gate fails, the objective stays open.
 
 Claude Code asks for your permission the first time Claude uses the `mcp__prime__objective` tool. Before you leave autonomous mode working alone, allow that tool, or the work waits for your answer.
 
@@ -166,6 +180,7 @@ At the end of a conversation, `/refine` asks Claude to look for a mistake that r
 ## Safety and cost
 
 - **Gates and the Python steps of a flow run without asking for permission.** That is why only you can start them.
+- **The objective and the gates are kept on your computer**, in the Claude Code folder (`~/.claude/plugins/store`), in a file that only your user can read. They are never read from the project, so a repository cannot bring a gate with it. Whoever can write in that folder can also change the code of your mods: do not give Claude permission to write there.
 - **A flow that comes from the project only runs after you approve it.** `/flow run` shows its steps, its files and what changed since your last approval, with a button that approves exactly those files and runs the flow. When a file cannot be shown whole, there is no button: read the folder in `.claude/flows` and use `/flow approve <name>`. If any file of the flow changes, it needs your approval again. The approval covers the folder of the flow, not other files of the project that its Python imports.
 - **Autonomous mode and flows spend tokens from your account**, like any conversation. Start with the default limits.
 - **The mod does not collect or send usage data.** It only uses the internet to install, to update and, on the first flow, to download its program from the releases of this repository. The mod only runs it if it matches the SHA-256 that came with the mod.
@@ -181,6 +196,8 @@ At the end of a conversation, `/refine` asks Claude to look for a mistake that r
 | "Say the task… or set an /objective first" | `/autonomous` needs a task on the same line or an active objective. |
 | A flow shows as "paused" | A step failed, a limit ran out or the session closed. Fix the cause and use `/flow resume`, or give up with `/flow stop`. |
 | `/flow resume` finds no flow after you closed the session | It only continues in the same session: open it with `claude --resume`. In another one, start it again. |
+| Autonomous mode is off after you opened the session again | That is on purpose. The objective and the gates are there: use `/autonomous`. |
+| "The objective and the gates were not saved…" | They work until you close the session, and may be missing when you open it again. The message has the reason: a full disk, for example. |
 | Python has old variables | Use `/prime reset`. |
 
 Found another problem? [Open an issue](https://github.com/alexkads/claude-prime/issues).

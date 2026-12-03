@@ -98,6 +98,12 @@ export const es: Messages = {
     noCommand: 'Di el comando: /gate --minutes 15 npm test',
   },
 
+  saved: {
+    back: (objective, gates) =>
+      `De vuelta: ${[objective && 'el objetivo', gates > 0 && count(gates, 'control', 'controles')].filter(Boolean).join(' y ')}. Nada se ejecuta hasta que lo pidas. Míralo en /prime.`,
+    failed: error => `El objetivo y los controles no se guardaron: cuando esta sesión se abra de nuevo, pueden faltar o estar desactualizados. ${error}`,
+  },
+
   autonomous: {
     phase,
     title: 'Modo autónomo',
