@@ -68,6 +68,7 @@ For a quick task, without an objective:
 | `/flow stop` and `/flow resume` | Stops for good, or continues a paused flow. |
 | `/refine [focus]` | Looks in the conversation for what is worth saving and proposes a small change. |
 | `/prime` | Opens the panel. `/prime reset` clears the Python variables. |
+| `/prime tokens [amount]` | Says how many tokens the session has used, or changes its limit: `/prime tokens 300k`. `/prime tokens off` takes the limit away. |
 | `/prime line` | Closes the line above the prompt, which then only appears while Prime is working, or brings it back for good. |
 | `/prime language [language]` | Says which language the mod speaks, or changes it. |
 
@@ -97,6 +98,7 @@ You closed the app or the terminal, and opened the same conversation with `claud
 | --- | --- |
 | The objective, open, paused or closed, with its proof | Autonomous mode: it is off until you send `/autonomous` |
 | The gates, in order, with their time and whether they passed the last time | The output of a gate that failed, and how many times it had failed |
+| The limit of tokens of the session and how much was used |  |
 | The flow that was running, paused: `/flow resume` continues it | The variables of the persistent Python, the cards in the conversation and the activity of the panel |
 
 **Nothing runs because you opened the session.** A message says what came back, and `/prime` shows it. A gate only runs with `/gate run`, with the Run button, in autonomous mode, or when Claude asks to close the objective. It then runs for real, even if it had passed and no file has changed. A gate that was running when the session closed comes back as one that has not run.
@@ -137,6 +139,19 @@ A gate passes when the command exits with code 0. In a Git project, a gate that 
 
 `/gate run` runs them all now, without autonomous mode. A gate may run for 5 minutes. For a slower one, say how long: `/gate --minutes 20 npm run e2e`.
 
+### Limit of tokens of the session
+
+In your first message, before Claude begins, Prime asks how many new tokens the session may use. Choose one of the amounts, type another, such as `300k`, or choose no limit. If you close the question, the session has no limit.
+
+It counts the conversation, the subagents, autonomous mode and the flows. When the session gets to the limit, Prime asks again before anything else goes to Claude:
+
+- **More tokens, or no limit**: the work goes on from where it was.
+- **Stop here**, or closing the question: the answer ends there, autonomous mode stops and the flow waits for `/flow resume`. In your next message, Prime asks again.
+
+The last answer from Claude, and those of subagents working at the same time, run to their end, so usage can go a little over the limit. The line above the prompt and the panel show how much is used. The limit comes back when you open the same session again. With `claude -p` nobody can answer, so there is no question.
+
+New tokens are the ones explained below. They are not the price of the session: what is only sent again costs less, but it also counts toward the limits of your account.
+
 ### Autonomous mode
 
 | Limit | Default | How to change it |
@@ -148,7 +163,7 @@ A gate passes when the command exits with code 0. In a Git project, a gate that 
 | Retries per gate | 3 | fixed |
 | Time for each gate | 5 minutes | `/gate --minutes 20 <command>`, up to 120 |
 
-New tokens are the input, the output and the cache writes. What the conversation already had, and is only sent again, does not count. The subagents of a flow do not count either: a flow has its own limits.
+New tokens are the input, the output and the cache writes. What the conversation already had, and is only sent again, does not count. Here, the subagents of a flow do not count either: a flow has its own limits. They do count toward the limit of the session.
 
 If something is still running in the background when a turn ends, autonomous mode waits for it before running the gates. It waits up to 10 minutes for a command, and until the time limit for a flow. Waiting does not use a round.
 
@@ -186,7 +201,7 @@ At the end of a conversation, `/refine` asks Claude to look for a mistake that r
 - **Gates and the Python steps of a flow run without asking for permission.** That is why only you can start them.
 - **The objective and the gates are kept on your computer**, in the Claude Code folder (`~/.claude/plugins/store`), in a file that only your user can read. They are never read from the project, so a repository cannot bring a gate with it. Whoever can write in that folder can also change the code of your mods: do not give Claude permission to write there.
 - **A flow that comes from the project only runs after you approve it.** `/flow run` shows its steps, its files and what changed since your last approval, with a button that approves exactly those files and runs the flow. When a file cannot be shown whole, there is no button: read the folder in `.claude/flows` and use `/flow approve <name>`. If any file of the flow changes, it needs your approval again. The approval covers the folder of the flow, not other files of the project that its Python imports.
-- **Autonomous mode and flows spend tokens from your account**, like any conversation. Start with the default limits.
+- **Autonomous mode and flows spend tokens from your account**, like any conversation. Start with the default limits, and with a limit of tokens for the session.
 - **The mod does not collect or send usage data.** It only uses the internet to install, to update and, on the first flow, to download its program from the releases of this repository. The mod only runs it if it matches the SHA-256 that came with the mod.
 
 ## Common problems

@@ -9,7 +9,9 @@ import {
   INSTRUCTIONS,
   MAX_OBJECTIVE,
   RETRIES,
+  TOKEN_CHOICES,
   bandText,
+  budgetText,
   cellLine,
   cellTitle,
   clickedCommand,
@@ -24,12 +26,15 @@ import {
   keepCards,
   lastLine,
   noticesText,
+  openedBudget,
   openedSession,
   parseGate,
   parseRequest,
+  parseTokens,
   progress,
   savedSession,
   short,
+  shortNumber,
   steps,
   summary,
   turnText,
@@ -51,6 +56,7 @@ const MAX_CELL_TIMEOUT = 540
 const objective = atom({ plugin: 'prime', key: 'objective' } as const, null, { shape: 'objective-1' })
 const gates = atom({ plugin: 'prime', key: 'gates' } as const, [], { shape: 'gates-1' })
 const autonomous = atom({ plugin: 'prime', key: 'autonomous' } as const, null, { shape: 'autonomous-1' })
+const budget = atom({ plugin: 'prime', key: 'budget' } as const, null, { shape: 'budget-1' })
 const flow = atom({ plugin: 'prime', key: 'flow' } as const, null, { shape: 'flow-1' })
 const running = atom({ plugin: 'prime', key: 'running' } as const, null, { shape: 'running-1' })
 const cards = atom({ plugin: 'prime', key: 'cards' } as const, [], { shape: 'cards-1' })
@@ -83,6 +89,12 @@ let responses = { turn: '', total: 0 }
 let repeated = { turn: '', tokens: 0 }
 let subagentTokens = 0
 
+/** The person sent something in this session: from here on there is somebody to ask for the limit of tokens. */
+let hasPerson = false
+
+/** The person chose to stop at the limit: no request goes to the model until they ask for something again. */
+let isOverLimit = false
+
 let inTurn = false
 let hasPending = false
 let pendingCommands: string[] = []
@@ -111,6 +123,8 @@ const LINE_KEY = 'line'
 
 /** Before the id of a session, where its objective and gates are kept. Only the mod writes there. */
 const SESSION_KEY = 'session:'
+/** Before the id of a session, where its limit of tokens is kept. Apart, so as not to push out the objectives. */
+const BUDGET_KEY = 'tokens:'
 /** Sessions kept; beyond them, the ones saved longest ago are left out. */
 const MAX_SESSIONS = 100
 
@@ -151,6 +165,9 @@ const inGateOrder = inOrder()
 
 /** One flow event at a time: each one reads and writes the same state file. */
 const enqueue = inOrder()
+
+/** One question at a time: subagents reach the limit together. */
+const inLimitOrder = inOrder()
 
 /** One save at a time, so that the last one is the one that stays. */
 const inSaveOrder = inOrder()
@@ -203,8 +220,8 @@ function save($: EngineInterface): Promise<void> {
 }
 
 /** All sessions share one file, which has a limit. */
-async function forgetOldSessions($: EngineInterface, current: string): Promise<void> {
-  const keys = (await $.store.keys()).filter(k => k.startsWith(SESSION_KEY) && k !== current)
+async function forgetOldSessions($: EngineInterface, current: string, prefix = SESSION_KEY): Promise<void> {
+  const keys = (await $.store.keys()).filter(k => k.startsWith(prefix) && k !== current)
 
   if (keys.length < MAX_SESSIONS) {
     return
@@ -234,6 +251,15 @@ async function restore($: EngineInterface): Promise<void> {
 }
 
 async function bringBack($: EngineInterface, session: string): Promise<void> {
+  // Another session: what was decided in the one before does not count here.
+  hasPerson = false
+  isOverLimit = false
+  const tokens = openedBudget(await $.store.get(BUDGET_KEY + session).catch(() => undefined))
+
+  if (tokens) {
+    await update($, budget, b => b ?? tokens)
+  }
+
   // The mod was only loaded again: the values are still there, and they are newer.
   if ((await read($, objective)) || (await read($, gates)).length > 0) {
     return
@@ -250,6 +276,132 @@ async function bringBack($: EngineInterface, session: string): Promise<void> {
       await note($, 'objective', back.objective.text, 'done', m.activity.back)
     }
   }
+}
+
+/** Without the copy, the person is only asked again when the session opens again. */
+function saveBudget($: EngineInterface): Promise<void> {
+  return inSaveOrder(async () => {
+    const session = await $.session.id()
+    const key = BUDGET_KEY + session
+    const b = await read($, budget)
+    const at = await $.clock.now()
+
+    if (b && (await $.session.id()) === session) {
+      await $.store.set(key, { format: 1, at, ...b })
+      await forgetOldSessions($, key, BUDGET_KEY)
+    }
+  }).catch(() => undefined)
+}
+
+/** The person asked for something: if the limit has been reached, they are asked again. */
+function personAsked(): void {
+  hasPerson = true
+  isOverLimit = false
+}
+
+/** Asks for an amount until the answer is one. It fails when the person closes the question or nobody is there. */
+async function askTokens<T>($: EngineInterface, question: string, choices: readonly { label: string; value: T }[]): Promise<T | number> {
+  let text = question
+
+  for (;;) {
+    const answer = await $.ui.ask(text, { header: m.tokens.header, options: choices.map(c => c.label) })
+    const choice = choices.find(c => c.label === answer)
+    const amount = choice ? choice.value : parseTokens(answer)
+
+    if (amount !== null || choice) {
+      return amount as T | number
+    }
+
+    text = m.tokens.notUnderstood(question)
+  }
+}
+
+/** Whether a request may go to the model. It asks for the limit in the first one, and again when it is reached. */
+function mayAskModel($: EngineInterface): Promise<boolean> {
+  return inLimitOrder(async () => {
+    const b = await read($, budget)
+
+    if (isOverLimit) {
+      return false
+    }
+
+    if (!b) {
+      if (hasPerson) {
+        await askLimit($)
+      }
+
+      return true
+    }
+
+    return b.limit === null || b.used < b.limit || askForMore($, b.used, b.limit)
+  })
+}
+
+async function askLimit($: EngineInterface): Promise<void> {
+  try {
+    const limit = await askTokens<number | null>($, m.tokens.question, [
+      ...TOKEN_CHOICES.map(value => ({ label: m.tokens.amount(value), value })),
+      { label: m.tokens.noLimit, value: null },
+    ])
+    await update($, budget, () => ({ limit, used: 0 }))
+    await saveBudget($)
+  } catch {
+    // Closed, or nobody to ask (claude -p): the work goes on as without the question.
+    await update($, budget, b => b ?? { limit: null, used: 0 })
+    $.ui.toast(m.tokens.notChosen)
+  }
+}
+
+async function askForMore($: EngineInterface, used: number, limit: number): Promise<boolean> {
+  const more = await askTokens<number | null | 'stop'>($, m.tokens.reached(shortNumber(used), shortNumber(limit)), [
+    ...TOKEN_CHOICES.slice(0, 2).map(value => ({ label: m.tokens.more(m.tokens.amount(value)), value })),
+    { label: m.tokens.noLimit, value: null },
+    { label: m.tokens.stopHere, value: 'stop' },
+  ]).catch(() => 'stop' as const)
+
+  if (more !== 'stop') {
+    await update($, budget, b => b && { ...b, limit: more === null ? null : b.used + more })
+    await saveBudget($)
+
+    return true
+  }
+
+  isOverLimit = true
+  await stop($, m.reasons.sessionTokens)
+  // No await: pausing the flow cancels its subagents, and one of them may be waiting for this answer.
+  detach($, interruptFlow($, m.flow.outOfTokens))
+
+  return false
+}
+
+async function spend($: EngineInterface, tokens: number): Promise<void> {
+  if (tokens > 0) {
+    await update($, budget, b => b && { ...b, used: b.used + tokens })
+  }
+}
+
+async function tokensCommand($: EngineInterface, text: string, isUser: boolean): Promise<string> {
+  await restore($)
+
+  if (text) {
+    const limit = text === 'off' ? null : parseTokens(text)
+
+    if (!isUser) {
+      return m.userOnly
+    }
+
+    if (limit === null && text !== 'off') {
+      return m.tokens.unknown(text)
+    }
+
+    await update($, budget, b => ({ limit, used: b?.used ?? 0 }))
+    await saveBudget($)
+    isOverLimit = false
+  }
+
+  const b = await read($, budget)
+
+  return b ? `${m.tokens.line(budgetText(m, b))}\n${m.tokens.howToChange}` : m.tokens.notAsked
 }
 
 async function python<T>($: EngineInterface, args: string[], request: unknown, seconds: number): Promise<T> {
@@ -830,11 +982,11 @@ async function stopFlow($: EngineInterface, reason: string): Promise<boolean> {
  * The session ends or opens again: its subagents and steps no longer exist, and the flow waits for
  * `/flow resume`. It says nothing in the conversation, where it would start a turn by itself.
  */
-async function interruptFlow($: EngineInterface): Promise<void> {
+async function interruptFlow($: EngineInterface, reason = m.flow.interrupted): Promise<void> {
   const f = await read($, flow)
 
   if (isActive(f)) {
-    await notifyFlow($, f.run, { type: 'interrupt', reason: m.flow.interrupted })
+    await notifyFlow($, f.run, { type: 'interrupt', reason })
     await update($, flow, x => (x?.run === f.run ? { ...x, agents: [] } : x))
   }
 }
@@ -910,6 +1062,8 @@ async function approveShown($: EngineInterface, shown: string): Promise<void> {
   if (a?.shown !== shown || a.answer !== '' || a.hidden.length > 0) {
     return
   }
+
+  personAsked()
 
   await answerApproval($, shown, '', approving, true)
 
@@ -1020,7 +1174,7 @@ function sourceName(source: string): string {
 }
 
 async function showAll($: EngineInterface): Promise<string> {
-  return summary(m, await read($, objective), await read($, gates), await read($, autonomous))
+  return summary(m, await read($, objective), await read($, gates), await read($, autonomous), await read($, budget))
 }
 
 export const register: Register = on => {
@@ -1263,6 +1417,9 @@ export const register: Register = on => {
         return { text: m.userOnly }
       }
 
+      await restore($)
+      personAsked()
+
       if (action === 'approve' && rest.length === 1) {
         const cwd = await $.session.cwd()
 
@@ -1430,6 +1587,7 @@ export const register: Register = on => {
       return { text: m.autonomous.noTask }
     }
 
+    personAsked()
     const startedAt = await $.clock.now()
     subagentTokens = 0
     await update($, gates, list => list.map(g => ({ ...g, failures: 0, fingerprint: null })))
@@ -1454,11 +1612,13 @@ export const register: Register = on => {
     return { text: m.autonomous.started(rounds, turns, minutes, tokens) }
   })
 
-  on('command.run', { command: 'refine' }, ($, e) => {
+  on('command.run', { command: 'refine' }, async ($, e) => {
     if (!isFromUser(e.origin)) {
       return { text: m.userOnly }
     }
 
+    await restore($)
+    personAsked()
     const text = m.prompt.refine(e.args.trim())
     $.clock.after(0, () => void $.prompt.submit({ text }).catch(error => $.ui.toast(`refine: ${messageOf(error)}`)))
 
@@ -1470,6 +1630,10 @@ export const register: Register = on => {
 
     if (action === 'language') {
       return { text: await languageCommand($, rest.join(' ')) }
+    }
+
+    if (action === 'tokens') {
+      return { text: await tokensCommand($, rest.join(' '), isFromUser(e.origin)) }
     }
 
     if (action === 'line') {
@@ -1500,6 +1664,10 @@ export const register: Register = on => {
     // A conversation picked in /resume has no session.start: it begins here, or in the first command.
     await restore($)
 
+    if (isFromUser(e.origin)) {
+      personAsked()
+    }
+
     return next(e)
   })
 
@@ -1517,11 +1685,22 @@ export const register: Register = on => {
   })
 
   on('turn.step', async function* ($, e, next) {
+    if (!(await mayAskModel($))) {
+      const answer = m.tokens.stopped
+      yield { kind: 'text', index: 0, text: answer }
+      yield { kind: 'stop', stopReason: 'end_turn', usage: null }
+
+      return { turnId: e.turnId, index: e.index, answer, toolUses: [], stopReason: 'end_turn', usage: null }
+    }
+
     const response = yield* next(e)
+    // The first response of a turn writes to the cache again whatever expired: it is the same context.
+    const isRepeated = e.agentId === undefined && e.index === 0
+    const again = isRepeated ? (response.usage?.cache_creation_input_tokens ?? 0) : 0
+    await spend($, newTokens(response.usage ?? undefined) - again)
 
     if (e.agentId === undefined && response.stopReason !== null) {
       if (responses.turn !== e.turnId) {
-        // The first response of a turn writes to the cache again whatever expired: it is the same context.
         repeated = { turn: e.turnId, tokens: response.usage?.cache_creation_input_tokens ?? 0 }
       }
 
@@ -1539,6 +1718,10 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
+
+    if ((await read($, budget))?.limit != null) {
+      await saveBudget($)
+    }
 
     if (e.agentId !== undefined) {
       // The subagents of a flow have the limits of the flow.
@@ -1614,7 +1797,7 @@ export const register: Register = on => {
     const { Box, Button, Text } = ui
     const a = await read($, autonomous)
     const activity = await read($, log)
-    const text = bandText(m, await read($, objective), await read($, gates), a, await read($, flow), activity, commands)
+    const text = bandText(m, await read($, objective), await read($, gates), a, await read($, flow), activity, commands, await read($, budget))
 
     return (
       <Box gap={1}>
@@ -1648,6 +1831,7 @@ export const register: Register = on => {
       gates: await read($, gates),
       running: await read($, running),
       autonomous: await read($, autonomous),
+      budget: await read($, budget),
       flow: await read($, flow),
       log: await read($, log),
       background: await read($, background),
