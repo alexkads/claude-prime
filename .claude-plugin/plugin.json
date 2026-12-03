@@ -1,6 +1,6 @@
 {
   "name": "prime",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Works like Prime Agent: a persistent Python REPL, an objective that only closes with proof, an autonomous mode with gates and limits, and flows of subagents in steps.",
   "types": "./types/index.d.ts"
 }

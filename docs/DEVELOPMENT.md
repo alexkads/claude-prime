@@ -24,6 +24,7 @@ The Rust program calls no model and does not stay running: it receives an event 
 | [`scripts/gate.py`](../scripts/gate.py) | Runs a gate, and skips it if it passed and the files have not changed |
 | [`scripts/flow.py`](../scripts/flow.py) | Downloads the program on first use, or builds it, and passes the requests on. It also finds the flow of a session that was opened again |
 | [`scripts/step.py`](../scripts/step.py) | Runs a Python step in its own process, with a time limit |
+| [`scripts/metrics.py`](../scripts/metrics.py) | Keeps the local metrics, if the person turned them on, and sums them up |
 | [`scripts/messages.py`](../scripts/messages.py) | What the scripts say to the user, in each language |
 | [`scripts/build_programs.py`](../scripts/build_programs.py) | Builds the program for each system and writes `programs.json` |
 | [`programs.json`](../programs.json) | The release that has the programs, the code they came from and the SHA-256 of each one |
@@ -57,6 +58,22 @@ Why in `$.store`: it is a file of the mod in the folder of Claude Code, outside 
 The hook on `turn.step` runs before each request to the model, of the conversation and of every subagent. That is where `mayAskModel` asks for the limit, the first time after the person sends something, and asks again when it is reached. If they choose to stop, the hook answers in place of the model and no request is sent.
 
 The limit and what was used are in `budget`, in the state of the session, and in `$.store`, in the key `tokens:<session>`, saved at the end of each turn. They are apart from the objective and the gates because almost every session has a limit, and the mod only keeps the last 100 of each.
+
+## The metrics
+
+They are off until the person sends `/prime metrics on`, which only they can do. The choice is in `$.store`, in the key `metrics`, and `record` reads it at each event, so turning them off counts in every open session.
+
+`record` hands a `Metric` to `metrics.py`, which adds a line to `metrics.jsonl` in the data folder of the mod. It holds nothing up, and a failure never stops the work. A process that is killed loses what was still being written.
+
+These rules keep them private. Do not loosen them:
+
+- A field is a number, a yes or no, or a word of a closed list. No field takes free text, not even cut or as a digest: a digest of a short command can be guessed.
+- `metrics.py` refuses a line with any other field, when it writes and when it reads. The list is there and in the type `Metric`, and a test checks that they are the same.
+- The id of the session goes in as a short digest, only to group its events. It can be matched with the conversations on the same computer.
+- The model only goes in when it has a common Claude name; any other is `other`, because the name may have an account in it.
+- Nothing of this uses the network.
+
+To measure something new, add it to `Metric`, to `EVENTS` and to the list in the README.
 
 ## Tools
 

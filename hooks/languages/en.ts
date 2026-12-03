@@ -1,6 +1,6 @@
 /** Everything a person reads, in English. The other languages have exactly these entries. */
 
-import type { Activity, Autonomous, Flow, Gate, Objective } from '../../types'
+import type { Activity, Autonomous, Flow, Gate, Objective, StopWhy } from '../../types'
 
 type Limit = { used: number; limit: number }
 type ChangeName = 'new' | 'changed' | 'removed' | 'same'
@@ -59,7 +59,7 @@ export const en = {
     },
     prime: {
       description: 'Opens the panel with the objective, gates, autonomous mode and flow',
-      argumentHint: '[tokens <amount> | line | reset | language <name>]',
+      argumentHint: '[tokens <amount> | metrics <on | off | clear> | line | reset | language <name>]',
     },
   },
 
@@ -303,6 +303,57 @@ export const en = {
     howToChange: 'To change the limit: /prime tokens 500k, or /prime tokens off.',
     notAsked: 'No limit yet. Prime asks in your first message.',
     unknown: (text: string) => `"${text}" is not an amount of tokens. Use /prime tokens 300k, or /prime tokens off.`,
+  },
+
+  /** What `/prime metrics` says. */
+  metrics: {
+    on: 'Metrics are on, for this session and the next ones. They stay on this computer and nothing is sent. They only have numbers and results: no message, code, command, name or path. To see them: /prime metrics. To stop: /prime metrics off.',
+    off: 'Metrics are off in every session. What was kept is still here: /prime metrics clear deletes it.',
+    cleared: 'Metrics deleted.',
+    unknown: (text: string) => `"${text}" is not an option. Use /prime metrics, or with on, off or clear.`,
+    isOn: 'Metrics: on, only on this computer. To stop: /prime metrics off.',
+    isOff: 'Metrics: off. To turn them on, only on this computer: /prime metrics on.',
+    empty: 'Nothing kept yet.',
+    compare: 'The tokens, rounds and seconds are medians. Different work gives different numbers: compare versions only with many sessions.',
+    file: (events: number, file: string) => `${count(events, 'event')} in ${file}`,
+    sessions: (n: number) => count(n, 'session'),
+    objectives: 'Objectives',
+    autonomous: 'Autonomous mode',
+    gates: 'Gates',
+    flows: 'Flows',
+    limit: 'Limit of tokens',
+    completed: (n: number, total: number) => `${n} of ${total} completed`,
+    refused: (n: number) => `${count(n, 'time')} a gate kept it open`,
+    tokens: (n: string) => `${n} tokens each`,
+    rounds: (n: number) => `${count(n, 'round')} each`,
+    times: (n: number) => count(n, 'time'),
+    ended: (reasons: string) => `ended by: ${reasons}`,
+    ran: (n: number) => `ran ${count(n, 'time')}`,
+    first: (n: number, total: number) => `${n} of ${total} passed on the first attempt in autonomous mode`,
+    seconds: (n: number) => `${n} s each`,
+    skipped: (n: number) => `${n} skipped, with nothing changed`,
+    errors: (n: number) => `${n} did not run`,
+    failed: (n: number) => `${n} failed`,
+    paused: (n: number) => `paused ${count(n, 'time')}`,
+    cut: (n: number) => `${n} with the output cut`,
+    reached: (n: number, raised: number) => `reached ${count(n, 'time')}, raised ${count(raised, 'time')}`,
+    why: {
+      rounds: 'limit of rounds',
+      turns: 'limit of turns',
+      tokens: 'limit of tokens',
+      minutes: 'limit of time',
+      gate: 'gate that kept failing',
+      everyGatePassed: 'every gate passed',
+      objectiveCompleted: 'objective completed',
+      notAccepted: 'message not accepted',
+      asked: '/autonomous stop',
+      pressedStop: 'Stop',
+      interrupted: 'turn interrupted',
+      turnError: 'turn with an error',
+      sessionEnded: 'end of the session',
+      sessionTokens: 'limit of tokens of the session',
+      error: 'error in Prime',
+    } satisfies Record<StopWhy, string>,
   },
 
   prime: {

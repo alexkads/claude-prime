@@ -40,6 +40,51 @@ export type Budget = {
   used: number
 }
 
+/** Why autonomous mode stopped: the key of its text in `reasons`, or `error` for anything that broke. */
+export type StopWhy =
+  | 'rounds'
+  | 'turns'
+  | 'tokens'
+  | 'minutes'
+  | 'gate'
+  | 'everyGatePassed'
+  | 'objectiveCompleted'
+  | 'notAccepted'
+  | 'asked'
+  | 'pressedStop'
+  | 'interrupted'
+  | 'turnError'
+  | 'sessionEnded'
+  | 'sessionTokens'
+  | 'error'
+
+/**
+ * What the metrics may keep, when the person turns them on. Only numbers and words of a closed list: never a
+ * text, a command, a name or a path. `scripts/metrics.py` has the same list and refuses the rest.
+ */
+export type Metric =
+  | { kind: 'gate'; result: 'passed' | 'failed' | 'skipped' | 'error'; seconds: number; attempt: number; autonomous: boolean }
+  | { kind: 'autonomous'; why: StopWhy; rounds: number; turns: number; tokens: number; seconds: number; gates: number }
+  | { kind: 'objective'; result: 'created' | 'completed' | 'refused' | 'cleared'; tokens: number }
+  | { kind: 'flow'; result: 'completed' | 'failed' | 'paused' | 'stopped'; seconds: number; steps: number; failed: number }
+  | { kind: 'python'; result: 'done' | 'failed' | 'error'; seconds: number; characters: number; cut: boolean; subagent: boolean }
+  | { kind: 'limit'; result: 'chosen' | 'unlimited' | 'reached' | 'raised' | 'stopped'; tokens: number }
+
+/** The metrics of one version of the mod with one model. The medians are null when there is nothing to measure. */
+export type MetricsGroup = {
+  version: string
+  model: string
+  sessions: number
+  objectives: { total: number; completed: number; refused: number; tokens: number | null }
+  autonomous: { total: number; why: Partial<Record<StopWhy, number>>; tokens: number | null; rounds: number | null }
+  gates: { total: number; first: number; firstPassed: number; skipped: number; errors: number; seconds: number | null }
+  flows: { total: number; completed: number; failed: number; paused: number }
+  python: { total: number; failed: number; cut: number }
+  limit: { reached: number; raised: number }
+}
+
+export type MetricsReport = { file: string; events: number; groups: MetricsGroup[] }
+
 /** A bash() command that ended without the model seeing the result. */
 export type Notice = { command: string; code: number; seconds: number; output: string; file: string }
 
