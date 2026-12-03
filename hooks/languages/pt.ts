@@ -191,7 +191,30 @@ export const pt: Messages = {
     refused: request => `Não aprovado. Nada rodou. Para decidir de novo: /flow run ${request}`,
   },
 
+  activity: {
+    title: 'Atividade',
+    none: 'Nada nesta sessão ainda. O Claude usa o Python do Prime para cruzar muitos arquivos ou ler um log grande.',
+    kinds: {
+      python: 'Python',
+      command: 'Comando',
+      gate: 'Portão',
+      objective: 'Objetivo',
+      autonomous: 'Modo autônomo',
+      flow: 'Fluxo',
+    },
+    running: 'rodando',
+    failed: 'falhou',
+    unchanged: 'já tinha passado, e nada mudou',
+    passed: 'passou',
+    cleared: 'apagado',
+    back: 'voltou da última vez',
+    exited: (code, seconds) => `terminou com ${code} depois de ${seconds} s`,
+  },
+
   band: {
+    now: text => `agora: ${text}`,
+    last: text => `último: ${text}`,
+    background: commands => `em segundo plano: ${commands}`,
     ready: 'pronto: /objective, /gate, /autonomous, /flow',
     autonomous: (p, round, rounds) => `autônomo ${phase[p]}, rodada ${round} de ${rounds}`,
     flow: title => `fluxo ${title}`,
@@ -200,7 +223,8 @@ export const pt: Messages = {
     objective: (s, text) => `objetivo ${objectiveStatus[s]}: ${text}`,
     panel: 'Painel',
     close: 'Fechar',
-    closed: 'Linha fechada. Para trazer de volta: /prime line',
+    closed: 'Linha fechada. Ela só aparece enquanto o Prime trabalha. Para ter sempre: /prime line',
+    hidden: 'Linha fechada nesta sessão. Nas próximas, ela só aparece enquanto o Prime trabalha. Para ter sempre: /prime line',
     back: 'A linha acima da caixa de mensagem voltou.',
   },
 
@@ -211,6 +235,7 @@ export const pt: Messages = {
   },
 
   card: {
+    usedPython: (n, failed) => `usou o Python ${n === 1 ? '1 vez' : `${n} vezes`}${failed > 0 ? ` (${failed} com erro)` : ''}`,
     waitingFor: 'Esperando',
     theFlow: name => `o fluxo ${name}`,
     theBackground: 'o trabalho em segundo plano',

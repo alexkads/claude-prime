@@ -72,6 +72,20 @@ export type CardBody =
     }
   | { kind: 'waiting'; what: string; detail: string }
   | { kind: 'closed'; objective: string; evidence: Evidence[]; detail: string }
+  /** What Prime did in one answer. */
+  | { kind: 'turn'; text: string }
+
+/** Something Prime is doing or did in this session, for the person to see. */
+export type Activity = {
+  id: string
+  /** When it began. */
+  at: number
+  kind: 'python' | 'command' | 'gate' | 'objective' | 'autonomous' | 'flow'
+  what: string
+  /** How it ended. */
+  detail: string
+  result: 'running' | 'done' | 'failed' | 'stopped'
+}
 
 /** A flow of the project that did not run, and what the user sees to decide. */
 export type Approval = {
@@ -102,6 +116,10 @@ declare module 'claude-code' {
       running: Shaped<string | null>
       cards: Shaped<Card[]>
       approval: Shaped<Approval | null>
+      /** What Prime did, oldest first. */
+      log: Shaped<Activity[]>
+      /** The bash() commands of the Python that are still running. */
+      background: Shaped<string[]>
     }
   }
 }

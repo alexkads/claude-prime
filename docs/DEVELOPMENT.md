@@ -64,6 +64,8 @@ A command started with `bash()` in the persistent Python runs in the background.
 
 A card in the conversation is a copy of how things were: it goes to `cards` in the state, and the hook on `Placed` draws it by its id. A failure to place one never stops the work.
 
+What Prime did is in `log`, in the state of the session: the last 50 activities, which the line above the prompt and the panel read. `note` writes one and `settle` says how it ended. Like the cards, it is only for the eyes: it costs no tokens, and a failure to write it never stops the work. The title of a Python cell is the exception: Claude writes it in the call, and without one the mod uses the first comment or line of the code.
+
 The approval of a flow takes the place of the output of `/flow run`. The text of that output stays, for where the card is not drawn.
 
 ## Languages

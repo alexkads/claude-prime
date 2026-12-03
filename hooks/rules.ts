@@ -1,10 +1,12 @@
 import type { Messages } from './languages'
-import type { Approval, Autonomous, CardBody, Flow, Gate, Limits, Notice, Objective, View } from '../types'
+import type { Activity, Approval, Autonomous, Card, CardBody, Flow, Gate, Limits, Notice, Objective, View } from '../types'
 
 export const LIMITS: Limits = { rounds: 3, turns: 12, minutes: 30, tokens: 80_000 }
 export const RETRIES = 3
 export const GATE_MINUTES = 5
 const MAX_GATE_MINUTES = 120
+/** Characters of what an activity says it is about. */
+const MAX_WHAT = 120
 export const MAX_OBJECTIVE = 4000
 /** Evidence longer than this does not go in the copy of a session: every session shares one file of 4 MiB. */
 const MAX_EVIDENCE = 20_000
@@ -284,6 +286,47 @@ export function isActive(f: Flow | null): f is Flow {
   return f?.view.status === 'running' || f?.view.status === 'paused'
 }
 
+/** What a cell is about: the title Claude gave it or, without one, its first comment or line of code. */
+export function cellTitle(title: unknown, code: unknown): string {
+  const lines = (typeof code === 'string' ? code : '').split('\n').map(line => line.trim()).filter(Boolean)
+  const line = lines.find(x => !/^(import|from)\s/.test(x)) ?? lines[0] ?? ''
+  const text = (typeof title === 'string' && title.trim()) || line.replace(/^#+\s*/, '')
+
+  return short(text)
+}
+
+/** One line, of a size that fits a row. */
+export function short(text: string): string {
+  const line = text.replace(/\s+/g, ' ').trim()
+
+  return line.length > MAX_WHAT ? `${line.slice(0, MAX_WHAT - 1)}…` : line
+}
+
+export function activityText(m: Messages, x: Activity): string {
+  return [`${m.activity.kinds[x.kind]}: ${x.what}`, x.detail].filter(Boolean).join(' · ')
+}
+
+/** The cell or the gate that is running now. The rest has its own place in the line. */
+export function doing(log: readonly Activity[]): Activity | undefined {
+  return log.filter(x => x.result === 'running' && (x.kind === 'python' || x.kind === 'gate')).at(-1)
+}
+
+/** What Prime did in one answer: the titles of its cells, without repeating them. */
+export function turnText(m: Messages, cells: readonly { what: string; failed: boolean }[]): string {
+  const titles = [...new Set(cells.map(c => c.what).filter(Boolean))]
+  const used = m.card.usedPython(cells.length, cells.filter(c => c.failed).length)
+
+  return titles.length > 0 ? `${used}: ${titles.join(' · ')}` : used
+}
+
+/** The lines of each answer are many: they never take the place of the other cards. */
+export function keepCards(list: readonly Card[], max: number): Card[] {
+  const last = (isTurn: boolean) => list.filter(c => (c.body.kind === 'turn') === isTurn).slice(-max)
+  const kept = new Set([...last(true), ...last(false)])
+
+  return list.filter(c => kept.has(c))
+}
+
 /** What the line above the prompt says next to the name of the mod. */
 export function bandText(
   m: Messages,
@@ -291,15 +334,23 @@ export function bandText(
   gates: readonly Gate[],
   a: Autonomous | null,
   f: Flow | null,
+  log: readonly Activity[],
+  background: readonly string[],
 ): string {
+  const now = doing(log)
+  // The others have a part of their own while they matter.
+  const last = log.filter(x => x.result !== 'running' && (x.kind === 'python' || x.kind === 'command')).at(-1)
   const isOn = a !== null && a.phase !== 'stopped'
   const passed = gates.filter(g => g.passed === true).length
   const failed = gates.filter(g => g.passed === false).length
   const parts = [
+    now && m.band.now(activityText(m, now)),
     isOn && m.band.autonomous(a.phase, a.rounds, a.limits.rounds),
     isActive(f) && m.band.flow(flowTitle(m, f.view)),
     gates.length > 0 && m.band.gates(passed, gates.length, failed),
+    background.length > 0 && m.band.background(short(background.join(', '))),
     objective && m.band.objective(objective.status, objective.text.replace(/\s+/g, ' ')),
+    !now && last && m.band.last(activityText(m, last)),
   ].filter(Boolean)
 
   return parts.length > 0 ? parts.join(' · ') : m.band.ready

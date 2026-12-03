@@ -3,10 +3,12 @@
 import type { ElementTable, RenderElement } from 'claude-code'
 
 import type { Messages } from './languages'
-import type { Approval, Autonomous, CardBody, Flow, Gate, Objective } from '../types'
-import { RETRIES, flowTitle, isActive, mark, progress, steps, tightest, usage } from './rules'
+import type { Activity, Approval, Autonomous, CardBody, Flow, Gate, Objective } from '../types'
+import { RETRIES, activityText, doing, flowTitle, isActive, mark, progress, steps, tightest, usage } from './rules'
 
 const BRAND = '#8b5cf6'
+/** Rows of what Prime did in the panel. */
+const MAX_SHOWN = 8
 
 type Ui = Pick<ElementTable, 'Box' | 'Button' | 'Code' | 'Progress' | 'Text'>
 type Press = () => Promise<void>
@@ -18,10 +20,14 @@ export type Status = {
   running: string | null
   autonomous: Autonomous | null
   flow: Flow | null
+  log: readonly Activity[]
+  /** The commands that are still running. */
+  background: readonly string[]
   now: number
 }
 
-const MARK_COLORS = { '✓': 'success', '✗': 'error', '▶': BRAND, '·': 'inactive' } as const
+const RESULT_MARKS = { running: '▶', done: '✓', failed: '✗', stopped: '■' } as const
+const MARK_COLORS = { '■': 'inactive', '✓': 'success', '✗': 'error', '▶': BRAND, '·': 'inactive' } as const
 
 /** Never shrinks: a long text beside it is what gets cut. */
 export function brand({ Box, Text }: Ui): RenderElement {
@@ -53,10 +59,11 @@ function limitBar({ Box, Text }: Ui, limit: { name: string; used: number; text: 
 }
 
 /** The small form of the pane: what reads at a glance, and nothing to click. */
-export function widget(m: Messages, ui: Ui, { objective, gates, autonomous: a, flow, now }: Status): RenderElement {
+export function widget(m: Messages, ui: Ui, { objective, gates, autonomous: a, flow, log, now }: Status): RenderElement {
   const { Box, Text } = ui
   const isOn = a !== null && a.phase !== 'stopped'
   const passed = gates.filter(g => g.passed === true).length
+  const latest = doing(log) ?? log.at(-1)
   const line = [
     isOn && m.widget.round(a.rounds, a.limits.rounds),
     gates.length > 0 && m.widget.gates(passed, gates.length),
@@ -70,6 +77,11 @@ export function widget(m: Messages, ui: Ui, { objective, gates, autonomous: a, f
         {objective ? `${objective.status === 'completed' ? '✓ ' : ''}${objective.text.replace(/\s+/g, ' ')}` : m.objective.none}
       </Text>
       {line.length > 0 && <Text dimColor>{line.join(' · ')}</Text>}
+      {latest && (
+        <Text dimColor wrap="truncate-end">
+          {`${RESULT_MARKS[latest.result]} ${plain(activityText(m, latest))}`}
+        </Text>
+      )}
       {isOn && limitBar(ui, tightest(m, a, now))}
     </Box>
   )
@@ -78,7 +90,7 @@ export function widget(m: Messages, ui: Ui, { objective, gates, autonomous: a, f
 export function panel(
   m: Messages,
   ui: Ui,
-  { objective, gates, running, autonomous: a, flow, now }: Status,
+  { objective, gates, running, autonomous: a, flow, log, background, now }: Status,
   press: { runGates: Press; stop: Press; stopFlow: Press },
 ): RenderElement {
   const { Box, Button, Code, Progress, Text } = ui
@@ -104,6 +116,24 @@ export function panel(
           <Text dimColor>{m.objective.noneHint}</Text>
         )}
         {(objective?.evidence ?? []).map(x => proof(ui, x))}
+      </Box>
+
+      <Box flexDirection="column">
+        {header(m.activity.title)}
+        {log.length === 0 && background.length === 0 && <Text dimColor>{m.activity.none}</Text>}
+        {background.map(command => activityRow(ui, '▶', '', `${m.activity.kinds.command}: ${command}`, m.activity.running))}
+        {log
+          .slice(-MAX_SHOWN)
+          .reverse()
+          .map(x =>
+            activityRow(
+              ui,
+              RESULT_MARKS[x.result],
+              time(x.at),
+              `${m.activity.kinds[x.kind]}: ${x.what}`,
+              x.result === 'running' ? m.activity.running : x.detail,
+            ),
+          )}
       </Box>
 
       <Box flexDirection="column">
@@ -154,6 +184,34 @@ export function panel(
   )
 }
 
+/** The hour and the minute, in the time of the person. */
+function time(at: number): string {
+  const date = new Date(at)
+
+  return [date.getHours(), date.getMinutes()].map(n => String(n).padStart(2, '0')).join(':')
+}
+
+function activityRow({ Box, Text }: Ui, sign: keyof typeof MARK_COLORS, at: string, what: string, detail: string): RenderElement {
+  return (
+    <Box flexDirection="row" gap={1}>
+      <Text color={MARK_COLORS[sign]}>{sign}</Text>
+      {at !== '' && (
+        <Text dimColor tabular>
+          {at}
+        </Text>
+      )}
+      <Box flexDirection="column" flexShrink={1}>
+        <Text>{plain(what)}</Text>
+        {detail !== '' && (
+          <Text dimColor size="footnote">
+            {plain(detail)}
+          </Text>
+        )}
+      </Box>
+    </Box>
+  )
+}
+
 function proof({ Box, Text }: Ui, x: { requirement: string; proof: string }): RenderElement {
   return (
     <Box flexDirection="row" gap={1}>
@@ -183,6 +241,19 @@ export function card(m: Messages, ui: Ui, body: CardBody): RenderElement {
           </Text>
         </Box>
         <Text dimColor>{body.detail}</Text>
+      </Box>
+    )
+  }
+
+  if (body.kind === 'turn') {
+    return (
+      <Box flexDirection="row" gap={1}>
+        {brand(ui)}
+        <Box flexShrink={1}>
+          <Text dimColor wrap="truncate-end">
+            {plain(body.text)}
+          </Text>
+        </Box>
       </Box>
     )
   }

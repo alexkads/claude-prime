@@ -3,7 +3,7 @@ import type { EngineInterface, PromptOrigin, Register, Timer, TurnUsage } from '
 
 import { CHOICES, LANGUAGES, detect, languageOf } from './languages'
 import type { Choice, Messages } from './languages'
-import type { Approval, Autonomous, CardBody, Evidence, Gate, Notice, Objective, View } from '../types'
+import type { Activity, Approval, Autonomous, CardBody, Evidence, Gate, Notice, Objective, View } from '../types'
 import {
   GATE_MINUTES,
   INSTRUCTIONS,
@@ -11,6 +11,7 @@ import {
   RETRIES,
   bandText,
   cellLine,
+  cellTitle,
   clickedCommand,
   closedCard,
   continueText,
@@ -20,20 +21,26 @@ import {
   initialText,
   isActive,
   isRefusal,
+  keepCards,
+  lastLine,
   noticesText,
   openedSession,
   parseGate,
   parseRequest,
   progress,
   savedSession,
+  short,
   steps,
   summary,
+  turnText,
 } from './rules'
 import { approvalCard, brand, card, panel, underPython, widget } from './views'
 
 const PANE = 'prime'
-/** Cards kept for the conversation to draw again; older ones disappear from it. */
+/** Cards kept for the conversation to draw again, the lines of each answer apart; older ones disappear from it. */
 const MAX_CARDS = 30
+/** What Prime did that the panel keeps. */
+const MAX_ACTIVITY = 50
 /** How often the panel redraws while autonomous mode is on, for the time used. */
 const REDRAW = 30_000
 /** How long autonomous mode waits for a background command before it goes on: a server never ends. */
@@ -48,6 +55,8 @@ const flow = atom({ plugin: 'prime', key: 'flow' } as const, null, { shape: 'flo
 const running = atom({ plugin: 'prime', key: 'running' } as const, null, { shape: 'running-1' })
 const cards = atom({ plugin: 'prime', key: 'cards' } as const, [], { shape: 'cards-1' })
 const approval = atom({ plugin: 'prime', key: 'approval' } as const, null, { shape: 'approval-2' })
+const log = atom({ plugin: 'prime', key: 'log' } as const, [], { shape: 'log-1' })
+const background = atom({ plugin: 'prime', key: 'background' } as const, [], { shape: 'background-1' })
 
 type ReplResponse = {
   output: string
@@ -114,8 +123,16 @@ let isSaving = true
 /** The session whose objective and gates were already looked for. After /clear or /resume it is another one. */
 let opened: { session: string; work: Promise<void> } | undefined
 
-/** The person closed the line above the prompt. */
+/** The person closed the line above the prompt: it only appears while Prime is working. */
 let isLineClosed = false
+
+/** Closed while Prime was working: it does not appear again in this session. */
+let isLineHidden = false
+
+/** The cells of the answer in progress, for the line in its end. Those of subagents too. */
+let cells: { what: string; failed: boolean }[] = []
+
+let activities = 0
 
 /** Runs one thing at a time, in the order they were asked for. */
 function inOrder(): <T>(work: () => Promise<T>) => Promise<T> {
@@ -228,6 +245,10 @@ async function bringBack($: EngineInterface, session: string): Promise<void> {
     await update($, objective, () => back.objective)
     await changeGates($, () => back.gates)
     $.ui.toast(m.saved.back(back.objective !== null, back.gates.length))
+
+    if (back.objective) {
+      await note($, 'objective', back.objective.text, 'done', m.activity.back)
+    }
   }
 }
 
@@ -270,6 +291,52 @@ async function runGate($: EngineInterface, request: Record<string, unknown>): Pr
   }
 }
 
+/** Writes down what Prime did. It is only for the eyes: without it, the work goes on the same. */
+async function note(
+  $: EngineInterface,
+  kind: Activity['kind'],
+  what: string,
+  result: Activity['result'],
+  detail = '',
+): Promise<string> {
+  activities += 1
+  const at = await $.clock.now()
+  const id = `${at}-${activities}`
+  await update($, log, list =>
+    [...list, { id, at, kind, what: short(what), detail: short(detail), result }].slice(-MAX_ACTIVITY),
+  ).catch(() => undefined)
+
+  return id
+}
+
+/** How an activity went: the one with this id, or the last of its kind. */
+async function settle(
+  $: EngineInterface,
+  which: { id: string } | { kind: Activity['kind'] },
+  result: Activity['result'],
+  detail = '',
+): Promise<void> {
+  await update($, log, list => {
+    const id = 'id' in which ? which.id : list.filter(x => x.kind === which.kind).at(-1)?.id
+
+    return list.map(x => (x.id === id ? { ...x, result, detail: short(detail) } : x))
+  }).catch(() => undefined)
+}
+
+/** Whatever was running has no end to wait for any more. */
+async function settleLost($: EngineInterface, isLost: (x: Activity) => boolean): Promise<void> {
+  await update($, log, list =>
+    list.map(x => (x.result === 'running' && isLost(x) ? { ...x, result: 'stopped' as const } : x)),
+  ).catch(() => undefined)
+}
+
+/** The commands of the REPL that will still raise a notice, and those that are still running. */
+async function setPending($: EngineInterface, pending: number, commands: string[]): Promise<void> {
+  hasPending = pending > 0
+  pendingCommands = commands
+  await update($, background, () => commands).catch(() => undefined)
+}
+
 async function shutDownRepl($: EngineInterface, session: string): Promise<void> {
   await python($, ['repl.py', 'shutdown'], { session }, 20)
 }
@@ -291,6 +358,10 @@ async function watchProcesses($: EngineInterface): Promise<void> {
     }
 
     hasPending = state !== 'nothing'
+
+    if (!hasPending) {
+      await setPending($, 0, [])
+    }
   } finally {
     watching = false
   }
@@ -302,8 +373,11 @@ async function watchProcesses($: EngineInterface): Promise<void> {
 
   if (hasPending) {
     const r = await python<{ notices: Notice[]; pending?: number; commands?: string[] }>($, ['repl.py', 'collect'], { session }, 20)
-    hasPending = (r.pending ?? 0) > 0
-    pendingCommands = r.commands ?? []
+    await setPending($, r.pending ?? 0, r.commands ?? [])
+
+    for (const n of r.notices) {
+      await note($, 'command', n.command, n.code === 0 ? 'done' : 'failed', m.activity.exited(n.code, n.seconds))
+    }
 
     if (r.notices.length > 0) {
       await $.prompt.submit({ text: noticesText(m, r.notices) })
@@ -367,7 +441,7 @@ async function place($: EngineInterface, body: CardBody): Promise<void> {
   try {
     cardsPlaced += 1
     const id = `${body.kind}-${await $.clock.now()}-${cardsPlaced}`
-    await update($, cards, list => [...list, { id, body }].slice(-MAX_CARDS))
+    await update($, cards, list => keepCards([...list, { id, body }], MAX_CARDS))
     await $.ui.place({ id })
   } catch {
     // Nothing draws cards here, or the conversation has reached its limit of them.
@@ -431,7 +505,11 @@ async function runGates(
     await update($, running, () => command)
     checking = command
     await save($)
-    const r = await runGate($, { command, cwd, timeout: minutes * 60, previous })
+    const id = await note($, 'gate', command, 'running')
+    const r = await runGate($, { command, cwd, timeout: minutes * 60, previous }).catch(async (error: unknown) => {
+      await settle($, { id }, 'failed', messageOf(error))
+      throw error
+    })
     let updated: Gate | undefined
     checking = null
     await changeGates($, list =>
@@ -452,6 +530,12 @@ async function runGates(
         return updated
       }),
     )
+
+    if (r.skipped) {
+      await settle($, { id }, 'done', m.activity.unchanged)
+    } else {
+      await settle($, { id }, r.passed ? 'done' : 'failed', r.passed ? m.activity.passed : lastLine(r.output) || m.activity.failed)
+    }
 
     if (updated && !updated.passed) {
       return updated
@@ -497,6 +581,8 @@ async function stop($: EngineInterface, reason: string): Promise<boolean> {
     redraw?.cancel()
     redraw = undefined
     $.ui.status(undefined)
+    const isDone = reason === m.reasons.everyGatePassed || reason === m.reasons.objectiveCompleted
+    await settle($, { kind: 'autonomous' }, isDone ? 'done' : 'stopped', reason)
     $.ui.toast(m.autonomous.stoppedBecause(reason))
   }
 
@@ -660,6 +746,10 @@ async function apply($: EngineInterface, run: string, r: StepResult): Promise<vo
     return
   }
 
+  const { status, reason } = r.view
+  const result = ({ running: 'running', completed: 'done', failed: 'failed', paused: 'stopped', stopped: 'stopped' } as const)[status]
+  await settle($, { kind: 'flow' }, result, status === 'running' ? '' : reason || m.flow.status[status])
+
   deadline?.cancel()
   deadline = r.deadline === null ? undefined : $.clock.after(r.deadline, () => detach($, notifyFlow($, run, { type: 'timeout' })))
   $.ui.status(r.view.status === 'running' ? `flow ${r.view.flow}` : undefined)
@@ -770,6 +860,7 @@ async function recoverFlow($: EngineInterface): Promise<void> {
       event: { type: 'interrupt', reason: m.flow.interrupted },
     })
     await update($, flow, f => f ?? { run, agents: [], view })
+    await note($, 'flow', view.flow, 'stopped', m.flow.status[view.status])
   }
 }
 
@@ -793,6 +884,7 @@ async function runFlow($: EngineInterface, text: string): Promise<string> {
   }
 
   await update($, flow, () => ({ run: r.run, agents: [], view: r.view }))
+  await note($, 'flow', r.view.flow, 'running')
   void $.ui.open({ id: PANE, title: 'Prime' })
   await apply($, r.run, r)
 
@@ -845,6 +937,10 @@ async function listFlows($: EngineInterface): Promise<string> {
   ]
     .filter(Boolean)
     .join('\n')
+}
+
+function isAutonomousOn(a: Autonomous | null): boolean {
+  return a !== null && a.phase !== 'stopped'
 }
 
 /** Gates, flows and autonomous mode run without asking: only the user turns them on. */
@@ -937,6 +1033,10 @@ export const register: Register = on => {
         type: 'object',
         properties: {
           code: { type: 'string', description: 'Python code' },
+          title: {
+            type: 'string',
+            description: 'What this cell does, in 3 to 8 words, in the language of the user: Prime shows it to them',
+          },
           timeout: {
             type: 'number',
             minimum: 1,
@@ -992,11 +1092,13 @@ export const register: Register = on => {
     })
     m = await detectLanguage($)
     await registerCommands($)
+    isLineHidden = false
     isLineClosed = (await $.store.get(LINE_KEY).catch(() => undefined)) === 'closed'
     // The line above the prompt may already be on the screen, in English.
     $.ui.invalidate('ui.render')
 
     await update($, running, () => null)
+    await settleLost($, () => true)
     await restore($)
     recovered = recoverFlow($)
     detach($, recovered)
@@ -1012,8 +1114,16 @@ export const register: Register = on => {
 
   // In tool.run, not in tool.call: this way the normal permission applies to the code.
   on('tool.run', { tool: 'mcp__prime__python' }, async ($, e) => {
-    const { code, timeout } = e as unknown as { code: string; timeout?: number }
+    const { code, timeout, title } = e as unknown as { code: string; timeout?: number; title?: string }
     const seconds = Math.min(Math.max(timeout ?? CELL_TIMEOUT, 1), MAX_CELL_TIMEOUT)
+    const cell = { what: cellTitle(title, code), failed: false }
+    cells.push(cell)
+    const id = await note($, 'python', cell.what, 'running')
+    const end = (error: string | null | undefined, output: string) => {
+      cell.failed = Boolean(error)
+
+      return settle($, { id }, error ? 'failed' : 'done', lastLine(error || output))
+    }
 
     try {
       const r = await python<ReplResponse>(
@@ -1031,8 +1141,7 @@ export const register: Register = on => {
       )
 
       if (e.agentId === undefined) {
-        hasPending = (r.pending ?? 0) > 0
-        pendingCommands = r.commands ?? []
+        await setPending($, r.pending ?? 0, r.commands ?? [])
       }
 
       const text = [
@@ -1044,8 +1153,12 @@ export const register: Register = on => {
         .filter(Boolean)
         .join('\n')
 
+      await end(r.error, r.output)
+
       return r.error ? { deny: text } : { result: text || '(no output)' }
     } catch (error) {
+      await end(messageOf(error), '')
+
       return { deny: messageOf(error) }
     }
   })
@@ -1078,6 +1191,7 @@ export const register: Register = on => {
 
     await changeObjective($, o => (o?.status === 'active' ? { ...o, status: 'completed' as const, evidence } : o))
     justClosed = true
+    await note($, 'objective', (await read($, objective))?.text ?? '', 'done', m.objective.status.completed)
 
     return { result: 'Objective completed.' }
   })
@@ -1192,7 +1306,12 @@ export const register: Register = on => {
     }
 
     if (text === 'clear') {
+      const cleared = await read($, objective)
       await changeObjective($, () => null)
+
+      if (cleared) {
+        await note($, 'objective', cleared.text, 'stopped', m.activity.cleared)
+      }
 
       return { text: m.objective.cleared }
     }
@@ -1206,6 +1325,10 @@ export const register: Register = on => {
         return o && changed ? { ...o, status: to } : o
       })
 
+      if (changed) {
+        await note($, 'objective', (await read($, objective))?.text ?? '', to === 'active' ? 'done' : 'stopped', m.objective.status[to])
+      }
+
       return { text: changed ? m.objective.changed(to) : m.objective.notThere(from) }
     }
 
@@ -1214,6 +1337,7 @@ export const register: Register = on => {
     }
 
     await changeObjective($, () => ({ text, status: 'active' as const, evidence: [] }))
+    await note($, 'objective', text, 'done', m.objective.status.active)
 
     return { text: m.objective.set(text) }
   })
@@ -1318,6 +1442,7 @@ export const register: Register = on => {
       limits: request.limits,
       reason: '',
     }))
+    await note($, 'autonomous', request.task || currentObjective?.text || '', 'running')
     redraw?.cancel()
     redraw = $.clock.every(REDRAW, () => $.ui.invalidate('ui.render'))
     void $.ui.open({ id: PANE, title: 'Prime' })
@@ -1348,6 +1473,7 @@ export const register: Register = on => {
     }
 
     if (action === 'line') {
+      isLineHidden = false
       await closeLine($, !isLineClosed)
 
       return { text: isLineClosed ? m.band.closed : m.band.back }
@@ -1355,6 +1481,7 @@ export const register: Register = on => {
 
     if (action === 'reset') {
       await shutDownRepl($, await $.session.id())
+      await setPending($, 0, [])
 
       return { text: m.prime.reset }
     }
@@ -1423,6 +1550,19 @@ export const register: Register = on => {
     }
 
     inTurn = false
+
+    if (e.reason !== 'answer') {
+      await settleLost($, x => x.kind === 'python')
+    }
+
+    if (cells.length > 0) {
+      const text = turnText(m, cells)
+      cells = []
+      await place($, { kind: 'turn', text })
+      // A closed line was there only because of these cells.
+      $.ui.invalidate('ui.render')
+    }
+
     void watchProcesses($).catch(error => $.ui.toast(m.prime.cannotWatch(messageOf(error))))
 
     if (e.reason === 'answer') {
@@ -1457,21 +1597,30 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (e.props.hasSurvey || isLineClosed) {
+    const isOn = isAutonomousOn(await read($, autonomous))
+    const commands = await read($, background)
+    const isWorking =
+      isOn ||
+      cells.length > 0 ||
+      commands.length > 0 ||
+      (await read($, running)) !== null ||
+      (await read($, flow))?.view.status === 'running'
+
+    if (e.props.hasSurvey || (isLineClosed && (isLineHidden || !isWorking))) {
       return next(e)
     }
 
     const ui = $.ui.resolve(e)
     const { Box, Button, Text } = ui
     const a = await read($, autonomous)
-    const isOn = a !== null && a.phase !== 'stopped'
-    const text = bandText(m, await read($, objective), await read($, gates), a, await read($, flow))
+    const activity = await read($, log)
+    const text = bandText(m, await read($, objective), await read($, gates), a, await read($, flow), activity, commands)
 
     return (
       <Box gap={1}>
         {brand(ui)}
         <Box flexShrink={1}>
-          <Text dimColor={!isOn} wrap="truncate-end">
+          <Text dimColor={!isWorking} wrap="truncate-end">
             {text}
           </Text>
         </Box>
@@ -1482,8 +1631,10 @@ export const register: Register = on => {
           role="dismiss"
           label={m.band.close}
           onPress={async () => {
+            // Otherwise it would not go away: it stays while Prime is working.
+            isLineHidden = isWorking
             await closeLine($, true)
-            $.ui.toast(m.band.closed)
+            $.ui.toast(isWorking ? m.band.hidden : m.band.closed)
           }}
         />
       </Box>
@@ -1498,6 +1649,8 @@ export const register: Register = on => {
       running: await read($, running),
       autonomous: await read($, autonomous),
       flow: await read($, flow),
+      log: await read($, log),
+      background: await read($, background),
       now: await $.clock.now(),
     }
 
@@ -1518,7 +1671,13 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'ToolUse', props: { tool: 'mcp__prime__python' } }, async ($, e, next) => {
     const row = await next(e)
-    const line = e.props.isRunning || e.props.isErrored ? '' : cellLine(m, e.props.output)
+    const { title } = (e.props.input ?? {}) as { title?: unknown }
+    const line = [
+      typeof title === 'string' && short(title),
+      !e.props.isRunning && !e.props.isErrored && cellLine(m, e.props.output),
+    ]
+      .filter(Boolean)
+      .join(' · ')
 
     return line ? underPython($.ui.resolve(e), row, line) : row
   })
