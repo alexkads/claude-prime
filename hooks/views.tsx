@@ -3,8 +3,8 @@
 import type { ElementTable, RenderElement } from 'claude-code'
 
 import type { Messages } from './languages'
-import type { Activity, Approval, Autonomous, CardBody, Flow, Gate, Objective } from '../types'
-import { RETRIES, activityText, doing, flowTitle, isActive, mark, progress, steps, tightest, usage } from './rules'
+import type { Activity, Approval, Autonomous, Budget, CardBody, Flow, Gate, Objective } from '../types'
+import { RETRIES, activityText, budgetText, doing, flowTitle, isActive, mark, progress, steps, tightest, usage } from './rules'
 
 const BRAND = '#8b5cf6'
 /** Rows of what Prime did in the panel. */
@@ -19,6 +19,7 @@ export type Status = {
   /** The command of the gate that is running now. */
   running: string | null
   autonomous: Autonomous | null
+  budget: Budget | null
   flow: Flow | null
   log: readonly Activity[]
   /** The commands that are still running. */
@@ -90,7 +91,7 @@ export function widget(m: Messages, ui: Ui, { objective, gates, autonomous: a, f
 export function panel(
   m: Messages,
   ui: Ui,
-  { objective, gates, running, autonomous: a, flow, log, background, now }: Status,
+  { objective, gates, running, autonomous: a, budget, flow, log, background, now }: Status,
   press: { runGates: Press; stop: Press; stopFlow: Press },
 ): RenderElement {
   const { Box, Button, Code, Progress, Text } = ui
@@ -162,6 +163,19 @@ export function panel(
         {header(m.autonomous.title, isOn && <Button key="stop" label={m.autonomous.stop} onPress={press.stop} />)}
         <Text dimColor>{isOn ? m.autonomous.phase[a.phase] : progress(m, a)}</Text>
         {a && usage(m, a, now).map(limit => isOn && limitBar(ui, limit))}
+      </Box>
+
+      <Box flexDirection="column">
+        {header(m.tokens.title)}
+        {budget && budget.limit !== null ? (
+          limitBar(ui, {
+            name: m.autonomous.limits.tokens,
+            used: Math.min(100, Math.round((100 * budget.used) / budget.limit)),
+            text: budgetText(m, budget),
+          })
+        ) : (
+          <Text dimColor>{budget ? budgetText(m, budget) : m.tokens.notAsked}</Text>
+        )}
       </Box>
 
       <Box flexDirection="column">

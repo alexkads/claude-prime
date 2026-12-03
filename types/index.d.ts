@@ -33,6 +33,13 @@ export type Autonomous = {
   reason: string
 }
 
+/** The new tokens of the session, its subagents and flows included. */
+export type Budget = {
+  /** null when the person wants no limit. */
+  limit: number | null
+  used: number
+}
+
 /** A bash() command that ended without the model seeing the result. */
 export type Notice = { command: string; code: number; seconds: number; output: string; file: string }
 
@@ -111,6 +118,8 @@ declare module 'claude-code' {
       objective: Shaped<Objective | null>
       gates: Shaped<Gate[]>
       autonomous: Shaped<Autonomous | null>
+      /** null until the person is asked. */
+      budget: Shaped<Budget | null>
       flow: Shaped<Flow | null>
       /** The command of the gate that is running now. */
       running: Shaped<string | null>

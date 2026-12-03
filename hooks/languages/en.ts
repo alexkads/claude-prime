@@ -59,7 +59,7 @@ export const en = {
     },
     prime: {
       description: 'Opens the panel with the objective, gates, autonomous mode and flow',
-      argumentHint: '[line | reset | language <name>]',
+      argumentHint: '[tokens <amount> | line | reset | language <name>]',
     },
   },
 
@@ -156,6 +156,7 @@ export const en = {
     interrupted: 'the turn was interrupted',
     turnError: 'the turn ended with an error',
     sessionEnded: 'the session ended',
+    sessionTokens: 'the session reached its limit of tokens',
   },
 
   flow: {
@@ -179,6 +180,7 @@ export const en = {
     notRunning: 'No flow is running.',
     notPaused: 'No flow is paused.',
     interrupted: 'the session ended, /flow resume continues it',
+    outOfTokens: 'the session reached its limit of tokens, /flow resume continues it',
     usage:
       'Use /flow, /flow run <name> [parameters], /flow check <name>, /flow approve <name>, /flow stop or /flow resume.',
     notStarted: 'Claude Code did not start the subagent',
@@ -223,6 +225,7 @@ export const en = {
   },
 
   band: {
+    tokens: (text: string) => `tokens ${text}`,
     now: (text: string) => `now: ${text}`,
     last: (text: string) => `last: ${text}`,
     background: (commands: string) => `in the background: ${commands}`,
@@ -276,6 +279,30 @@ export const en = {
     objectiveHint: 'Puts /objective and the text in the prompt',
     promptHasText: 'The prompt has text. Send it or clear it, and try again.',
     cannotWrite: (text: string) => `Could not write in the prompt. Type: ${text}`,
+  },
+
+  /** The limit of tokens of the whole session. */
+  tokens: {
+    title: 'Tokens of the session',
+    /** At most 12 characters. */
+    header: 'Tokens',
+    question:
+      'How many new tokens may this session use? It counts the conversation, the subagents and the flows. When it gets there, Prime stops and asks you. For another amount, type it: 300k, for example.',
+    amount: (n: number) => (n < 1_000_000 ? `${n / 1000}k` : `${n / 1_000_000} million`),
+    noLimit: 'No limit',
+    notUnderstood: (question: string) => `That is not an amount of tokens. Type it like 300k or 1.5M. ${question}`,
+    reached: (used: string, limit: string) =>
+      `This session has used ${used} new tokens, of the limit of ${limit}. May it use more? You can also type how many more, such as 100k.`,
+    more: (amount: string) => `${amount} more`,
+    stopHere: 'Stop here',
+    stopped:
+      '[Prime] Stopped: this session reached its limit of tokens, and the work may be unfinished. Send a message to decide again, or change the limit with /prime tokens 500k.',
+    notChosen: 'This session has no limit of tokens. To set one: /prime tokens 300k',
+    unlimited: (used: string) => `${used} used, no limit`,
+    line: (text: string) => `Tokens of the session: ${text}`,
+    howToChange: 'To change the limit: /prime tokens 500k, or /prime tokens off.',
+    notAsked: 'No limit yet. Prime asks in your first message.',
+    unknown: (text: string) => `"${text}" is not an amount of tokens. Use /prime tokens 300k, or /prime tokens off.`,
   },
 
   prime: {

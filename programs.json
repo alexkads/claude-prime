@@ -1,10 +1,10 @@
 {
-  "release": "v0.11.0",
-  "code": "205072c23c086629",
+  "release": "v0.12.0",
+  "code": "da20e8900bb7b48e",
   "sha256": {
-    "prime-flow-macos-arm64": "f1b32b3f888b258832d60671b5c4d61b676924f276ec2a9df114d87da3bc6cdf",
-    "prime-flow-macos-x86_64": "c82419c7adabedd7312968acbfd6edc81bcbfc9a3c3f0dcf01d9ead64c51ae21",
-    "prime-flow-linux-x86_64": "e9e4175698d0655452eb96637ea8edb3def3c3140e9a8624d2dcc7d5f27d1b1d",
-    "prime-flow-linux-arm64": "f5b5fc88bd92c94dc46e854d9591649ea6ecfa1fbb1bb9ad68bb1da4d9477fd0"
+    "prime-flow-macos-arm64": "2f4db79e74d9a6b91faac983d4ca3028ab9cb54f0d1bc3389f900a621c7043a0",
+    "prime-flow-macos-x86_64": "2fb1cb9c45d5a2128b8c60417b9362b9f41855fb3fe55a93c16b1928e86bac02",
+    "prime-flow-linux-x86_64": "ce6dd86789a3b9d18a81d68b587e8fd84a70ae2b340958da238c140a43870c86",
+    "prime-flow-linux-arm64": "feb4368cce360de037f6157e507439225f3b1803b161034a6346906487090922"
   }
 }

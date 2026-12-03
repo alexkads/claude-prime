@@ -52,6 +52,12 @@ How the objective and the gates are kept:
 
 Why in `$.store`: it is a file of the mod in the folder of Claude Code, outside the project, that only the user can read, and Claude Code locks it at each write. A gate is a shell command, so whoever writes there chooses a command that may run. Only the commands that come from the user change it, and no tool of the mod writes in those keys. A model with permission to write in that folder could already change the mod itself, which is in the same folder, so the copy gives it nothing new. `$.state` with `lasts: 'transcript'` does not serve: it needs a newer Claude Code, comes back in a fork, and a rewind would bring back what the person removed.
 
+## The limit of tokens
+
+The hook on `turn.step` runs before each request to the model, of the conversation and of every subagent. That is where `mayAskModel` asks for the limit, the first time after the person sends something, and asks again when it is reached. If they choose to stop, the hook answers in place of the model and no request is sent.
+
+The limit and what was used are in `budget`, in the state of the session, and in `$.store`, in the key `tokens:<session>`, saved at the end of each turn. They are apart from the objective and the gates because almost every session has a limit, and the mod only keeps the last 100 of each.
+
 ## Tools
 
 The model gets four tools: `mcp__prime__python`, `mcp__prime__objective` (view and complete the objective), `mcp__prime__language` (change the language of the mod, when the user asks) and `mcp__prime__deliver`, which only works for the subagent of a flow.

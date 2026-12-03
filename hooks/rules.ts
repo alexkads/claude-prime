@@ -1,7 +1,11 @@
 import type { Messages } from './languages'
-import type { Activity, Approval, Autonomous, Card, CardBody, Flow, Gate, Limits, Notice, Objective, View } from '../types'
+import type { Activity, Approval, Autonomous, Budget, Card, CardBody, Flow, Gate, Limits, Notice, Objective, View } from '../types'
 
 export const LIMITS: Limits = { rounds: 3, turns: 12, minutes: 30, tokens: 80_000 }
+/** What the question at the start of a session offers, next to no limit and to an amount that is typed. */
+export const TOKEN_CHOICES = [200_000, 500_000, 1_000_000] as const
+const MIN_TOKENS = 1000
+const MAX_TOKENS = 1_000_000_000
 export const RETRIES = 3
 export const GATE_MINUTES = 5
 const MAX_GATE_MINUTES = 120
@@ -47,6 +51,37 @@ export function parseRequest(m: Messages, text: string): Request {
     limits[name] = Number(value)
     rest = rest.slice(chunk.length)
   }
+}
+
+/** Reads an amount as a person types it: 300000, 300.000, 300k, 300 mil, 1.5M. null when it is not one. */
+export function parseTokens(text: string): number | null {
+  const typed = text.trim().toLowerCase().replace(/\s*tokens?$/, '')
+  const unit = /^(\d+(?:[.,]\d+)?)\s*(?:(k|mil|thousand)|(?:m|mi|million|millions|milhão|milhões|millón|millones))$/.exec(typed)
+  let amount = NaN
+
+  if (unit) {
+    amount = Math.round(Number((unit[1] ?? '').replace(',', '.')) * (unit[2] ? 1000 : 1_000_000))
+  } else if (/^(\d+|\d{1,3}([., ]\d{3})+)$/.test(typed)) {
+    amount = Number(typed.replace(/\D/g, ''))
+  }
+
+  return amount >= MIN_TOKENS && amount <= MAX_TOKENS ? amount : null
+}
+
+/** Reads what was saved of the tokens of a session, which may be damaged. null when the person has to be asked. */
+export function openedBudget(saved: unknown): Budget | null {
+  if (!isRecord(saved) || saved.format !== 1) {
+    return null
+  }
+
+  const { limit, used } = saved
+  const isAmount = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0
+
+  return isAmount(used) && (limit === null || isAmount(limit)) ? { limit, used } : null
+}
+
+export function budgetText(m: Messages, b: Budget): string {
+  return b.limit === null ? m.tokens.unlimited(shortNumber(b.used)) : m.of(shortNumber(b.used), shortNumber(b.limit))
 }
 
 /** Reads `/gate [--minutes N] <command>`. Any other option belongs to the command. */
@@ -240,11 +275,18 @@ function gateLine(m: Messages, g: Gate, i: number): string {
   return `${i + 1}. ${mark(g)} ${g.command}${g.minutes ? ` ${m.gates.upTo(g.minutes)}` : ''}`
 }
 
-export function summary(m: Messages, objective: Objective | null, gates: readonly Gate[], a: Autonomous | null): string {
+export function summary(
+  m: Messages,
+  objective: Objective | null,
+  gates: readonly Gate[],
+  a: Autonomous | null,
+  budget: Budget | null,
+): string {
   return [
     objective ? m.objective.line(objective.status, objective.text) : `${m.objective.none}.`,
     gates.length > 0 ? `${m.gates.line}\n${gates.map((g, i) => gateLine(m, g, i)).join('\n')}` : m.gates.none,
     m.autonomous.line(progress(m, a)),
+    ...(budget ? [m.tokens.line(budgetText(m, budget))] : []),
   ].join('\n')
 }
 
@@ -336,6 +378,7 @@ export function bandText(
   f: Flow | null,
   log: readonly Activity[],
   background: readonly string[],
+  budget: Budget | null,
 ): string {
   const now = doing(log)
   // The others have a part of their own while they matter.
@@ -353,7 +396,9 @@ export function bandText(
     !now && last && m.band.last(activityText(m, last)),
   ].filter(Boolean)
 
-  return parts.length > 0 ? parts.join(' · ') : m.band.ready
+  const tokens = budget && budget.limit !== null ? [m.band.tokens(budgetText(m, budget))] : []
+
+  return [...(parts.length > 0 ? parts : [m.band.ready]), ...tokens].join(' · ')
 }
 
 export function shortNumber(n: number): string {

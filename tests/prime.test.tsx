@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, TurnUsage } from 'claude-code'
 
 import { detect, LANGUAGES, languageOf } from '../hooks/languages'
-import { cellLine, cellTitle, keepCards, openedSession, parseGate, parseRequest, turnText } from '../hooks/rules'
+import { cellLine, cellTitle, keepCards, openedBudget, openedSession, parseGate, parseRequest, parseTokens, turnText } from '../hooks/rules'
 
 type Call = { script: string; request: Record<string, unknown> }
 
@@ -1271,7 +1271,7 @@ async function processes($: Engine, on: On, respond: (c: Call) => unknown) {
   }
   await open('s1')
 
-  return { ...base, store, disk, pick, reopen }
+  return { ...base, store, disk, pick, open, reopen }
 }
 
 test('the objective and the gates come back in the same session, with autonomous mode off', async ($, on) => {
@@ -1462,4 +1462,177 @@ test('a store that does not save does not stop the commands, and the person hear
   expect((await command($, 'gate', 'pnpm test')).text).toContain('1. · pnpm test')
   expect((await command($, 'objective', 'finish')).text).toContain('Objective set')
   expect(toasts).toEqual([expect.stringContaining('were not saved')])
+})
+
+test('reads an amount of tokens as a person types it', () => {
+  for (const [text, amount] of [
+    ['300000', 300_000],
+    ['300.000', 300_000],
+    ['1,500,000 tokens', 1_500_000],
+    ['300k', 300_000],
+    ['300 mil', 300_000],
+    ['1,5M', 1_500_000],
+    ['2 milhões', 2_000_000],
+    ['1 million', 1_000_000],
+  ] as const) {
+    expect(parseTokens(text)).toBe(amount)
+  }
+
+  for (const text of ['', '300', '0', '-5k', 'a lot', '1.5', '99999 million']) {
+    expect(parseTokens(text)).toBe(null)
+  }
+})
+
+test('a damaged copy of the limit is the same as none', () => {
+  expect(openedBudget({ format: 1, at: 1, limit: 5000, used: 10 })).toEqual({ limit: 5000, used: 10 })
+  expect(openedBudget({ format: 1, limit: null, used: 10 })).toEqual({ limit: null, used: 10 })
+
+  for (const saved of [undefined, 'x', { limit: 1, used: 1 }, { format: 1, limit: '5', used: 1 }, { format: 1, limit: 5, used: -1 }]) {
+    expect(openedBudget(saved)).toBe(null)
+  }
+})
+
+/** Plays the person: an answer per question, and null closes it. */
+function person(on: On, answers: (string | null)[]) {
+  const questions: string[] = []
+  on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
+    const { question } = (e as unknown as { questions: { question: string }[] }).questions[0]!
+    questions.push(question)
+    const answer = answers.shift()
+
+    return answer == null
+      ? { deny: 'closed' }
+      : ({ result: { questions: [], answers: { [question]: answer } } } as never)
+  })
+
+  return questions
+}
+
+const say = ($: Engine, text: string) => $.prompt.submit({ text, origin: USER, wait: false } as never)
+
+/** One request to the model, with the text that comes back. */
+async function request($: Engine, turnId: string, index: number, agentId?: string): Promise<string> {
+  const stream = $.turn.step({ turnId, index, model: 'm', messageCount: 1, ...(agentId && { agentId }) } as never)
+
+  for (;;) {
+    const piece = await stream.next()
+
+    if (piece.done) {
+      return (piece.value as { answer: string }).answer
+    }
+  }
+}
+
+const COSTS: TurnUsage = {
+  input_tokens: 100,
+  output_tokens: 900,
+  cache_read_input_tokens: 70_000,
+  cache_creation_input_tokens: 99_000,
+  model: 'm',
+}
+
+test('asks for the limit once, and again when the session reaches it', async ($, on) => {
+  const questions = person(on, ['muito', '100 mil', 'Mais 200 mil', 'Parar aqui', 'Sem limite'])
+  engine(on, () => ({}), COSTS)
+  mock.store(on)
+  mock.env(on, {})
+  on('settings.read', () => ({ value: { language: 'portuguese' } }) as never)
+  on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
+  await $.session.start({ source: 'startup', cwd: '/project' } as never)
+  expect(questions).toEqual([])
+
+  await say($, 'oi')
+  // The first request repeats the context: only 1000 are new.
+  expect(await request($, 'b1', 0)).toBe('ok')
+  expect(questions).toHaveLength(2)
+  expect(questions[1]).toContain('Isso não é uma quantidade')
+  expect((await command($, 'prime', 'tokens')).text).toContain('1k de 100k')
+
+  // A subagent counts everything, and reaches the limit.
+  expect(await request($, 'b2', 0, 'a1')).toBe('ok')
+  expect(questions).toHaveLength(2)
+  expect(await request($, 'b1', 1)).toBe('ok')
+  expect(questions).toHaveLength(3)
+  expect(questions[2]).toContain('101k')
+  expect((await command($, 'prime', 'tokens')).text).toContain('201k de 301k')
+
+  expect(await request($, 'b1', 2)).toBe('ok')
+  // Two at the same time: one question, and neither goes to the model.
+  const both = await Promise.all([request($, 'b1', 3), request($, 'b2', 1, 'a1')])
+  expect(both.every(text => text.startsWith('[Prime] Parado'))).toBe(true)
+  expect(questions).toHaveLength(4)
+  expect((await command($, 'prime', 'tokens')).text).toContain('301k de 301k')
+
+  // The next message asks again.
+  await say($, 'continua')
+  expect(await request($, 'b3', 0)).toBe('ok')
+  expect(questions).toHaveLength(5)
+  expect((await command($, 'prime', 'tokens')).text).toContain('sem limite')
+})
+
+test('closing the first question leaves the session without a limit, and /prime tokens sets one', async ($, on) => {
+  const questions = person(on, [null, null])
+  const { toasts } = engine(on, () => ({}), COSTS)
+  mock.store(on)
+  await command($, 'prime', 'reset')
+  await say($, 'hi')
+  expect(await request($, 'c1', 0)).toBe('ok')
+  expect(await request($, 'c1', 1)).toBe('ok')
+  expect(questions).toHaveLength(1)
+  expect(toasts.at(-1)).toContain('/prime tokens 300k')
+
+  expect((await command($, 'prime', 'tokens lots')).text).toContain('lots')
+  expect((await command($, 'prime', 'tokens 50k')).text).toContain('101k')
+  // Over the new limit: closing this question stops.
+  expect(await request($, 'c1', 2)).toContain('[Prime]')
+  expect(questions).toHaveLength(2)
+  await command($, 'prime', 'tokens off')
+  expect(await request($, 'c1', 3)).toBe('ok')
+})
+
+test('stopping at the limit also stops autonomous mode and pauses the flow', async ($, on) => {
+  const events: { type: string; reason?: string }[] = []
+  person(on, ['1k', 'x', null])
+  const { sent, clock } = engine(
+    on,
+    c => {
+      if (c.request.op === 'start') {
+        return { ...answer('running'), run: '/data/9' }
+      }
+
+      events.push(c.request.event as { type: string })
+
+      return answer('paused')
+    },
+    COSTS,
+  )
+  mock.store(on)
+  await command($, 'flow', 'run sample')
+  await command($, 'autonomous', 'go')
+  await clock.settle()
+  expect(await request($, 'd1', 0)).toBe('ok')
+  expect(await request($, 'd1', 1)).toContain('[Prime]')
+  await clock.settle()
+  expect(events).toEqual([{ type: 'interrupt', reason: expect.stringContaining('/flow resume') }])
+  await endTurn($, clock)
+  expect(sent).toHaveLength(1)
+  expect((await command($, 'prime', '')).text).toContain('tokens')
+})
+
+test('the limit comes back with the session, and another session is asked', async ($, on) => {
+  const questions = person(on, ['200k', '500k'])
+  const { pick, open } = await processes($, on, () => ({}))
+  await say($, 'hi')
+  await request($, 'e1', 0)
+  expect(questions).toHaveLength(1)
+  await open('s2')
+  expect((await command($, 'prime', 'tokens')).text).toContain('No limit yet')
+  expect(await open('s1')).toContain('Tokens of the session: 0 of 200k')
+  await say($, 'hi')
+  await request($, 'e2', 0)
+  expect(questions).toHaveLength(1)
+  pick('s3')
+  await say($, 'hi')
+  await request($, 'e3', 0)
+  expect(questions).toHaveLength(2)
 })
