@@ -191,7 +191,30 @@ export const es: Messages = {
     refused: request => `No aprobado. No se ejecutó nada. Para decidir de nuevo: /flow run ${request}`,
   },
 
+  activity: {
+    title: 'Actividad',
+    none: 'Nada en esta sesión todavía. Claude usa el Python de Prime para cruzar muchos archivos o leer un log grande.',
+    kinds: {
+      python: 'Python',
+      command: 'Comando',
+      gate: 'Control',
+      objective: 'Objetivo',
+      autonomous: 'Modo autónomo',
+      flow: 'Flujo',
+    },
+    running: 'en marcha',
+    failed: 'falló',
+    unchanged: 'ya había pasado, y nada cambió',
+    passed: 'pasó',
+    cleared: 'borrado',
+    back: 'volvió de la última vez',
+    exited: (code, seconds) => `terminó con ${code} después de ${seconds} s`,
+  },
+
   band: {
+    now: text => `ahora: ${text}`,
+    last: text => `último: ${text}`,
+    background: commands => `en segundo plano: ${commands}`,
     ready: 'listo: /objective, /gate, /autonomous, /flow',
     autonomous: (p, round, rounds) => `autónomo ${phase[p]}, ronda ${round} de ${rounds}`,
     flow: title => `flujo ${title}`,
@@ -200,7 +223,8 @@ export const es: Messages = {
     objective: (s, text) => `objetivo ${objectiveStatus[s]}: ${text}`,
     panel: 'Panel',
     close: 'Cerrar',
-    closed: 'Línea cerrada. Para traerla de vuelta: /prime line',
+    closed: 'Línea cerrada. Solo aparece mientras Prime trabaja. Para tenerla siempre: /prime line',
+    hidden: 'Línea cerrada en esta sesión. En las próximas, solo aparece mientras Prime trabaja. Para tenerla siempre: /prime line',
     back: 'La línea sobre el cuadro de mensaje volvió.',
   },
 
@@ -211,6 +235,7 @@ export const es: Messages = {
   },
 
   card: {
+    usedPython: (n, failed) => `usó Python ${n === 1 ? '1 vez' : `${n} veces`}${failed > 0 ? ` (${failed} con error)` : ''}`,
     waitingFor: 'Esperando',
     theFlow: name => `el flujo ${name}`,
     theBackground: 'el trabajo en segundo plano',

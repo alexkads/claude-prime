@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, TurnUsage } from 'claude-code'
 
 import { detect, LANGUAGES, languageOf } from '../hooks/languages'
-import { cellLine, openedSession, parseGate, parseRequest } from '../hooks/rules'
+import { cellLine, cellTitle, keepCards, openedSession, parseGate, parseRequest, turnText } from '../hooks/rules'
 
 type Call = { script: string; request: Record<string, unknown> }
 
@@ -819,8 +819,9 @@ test('a wait leaves a line with the command', async ($, on) => {
   await clock.settle()
   await $.tool.call({ tool: 'mcp__prime__python', code: 'bash("make all")' })
   await endTurn($, clock)
-  expect(placed).toHaveLength(1)
-  const ui = await draw($, 'Placed', { plugin: 'prime', id: placed[0] })
+  // The first is the line of what Prime did in the answer.
+  expect(placed).toHaveLength(2)
+  const ui = await draw($, 'Placed', { plugin: 'prime', id: placed[1] })
   expect(await has(ui, /make all/)).toBe(true)
   expect(await has(ui, /up to 10 minutes, no tokens spent/)).toBe(true)
   await ui.unmount()
@@ -846,6 +847,18 @@ test('only the Python cells get the line', async ($, on) => {
   ] as const) {
     const ui = await draw($, 'ToolUse', { ...props, ...change })
     expect(await has(ui, /^3 files changed$/)).toBe(shown)
+    await ui.unmount()
+  }
+
+  const titled = { ...props, input: { code: 'x', title: 'Count the files' } }
+
+  for (const [change, line] of [
+    [{ output: 'a\n3 files' }, /^Count the files · 3 files$/],
+    [{ isRunning: true }, /^Count the files$/],
+    [{ isErrored: true, output: 'KeyError' }, /^Count the files$/],
+  ] as const) {
+    const ui = await draw($, 'ToolUse', { ...titled, ...change })
+    expect(await has(ui, line)).toBe(true)
     await ui.unmount()
   }
 })
@@ -1063,6 +1076,135 @@ test('the line above the prompt closes, stays closed and comes back', async ($, 
   expect(await isThere()).toBe(true)
   expect((await command($, 'prime', 'line')).text).toContain('Linha fechada')
   expect(await isThere()).toBe(false)
+})
+
+const BAND = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 80, scroll: { offset: 0, bodyRows: 10 }, view: {} }
+const cell = ($: Engine, code: string, title?: string) =>
+  $.tool.call({ tool: 'mcp__prime__python', code, ...(title === undefined ? {} : { title }) } as never)
+
+test('a cell is told by its title or, without one, by its first comment or line', () => {
+  expect(cellTitle(' Count the errors ', 'x = 1')).toBe('Count the errors')
+  expect(cellTitle(undefined, 'import re\n\n# Count the errors\nx = 1')).toBe('Count the errors')
+  expect(cellTitle('', 'import re')).toBe('import re')
+  expect(cellTitle(3, undefined)).toBe('')
+  expect(cellTitle('a'.repeat(500), '')).toHaveLength(120)
+})
+
+test('the line of an answer does not repeat a title, and leaves the other cards in place', () => {
+  const ok = { what: 'Read the log', failed: false }
+  expect(turnText(LANGUAGES.en, [ok])).toBe('used Python 1 time: Read the log')
+  expect(turnText(LANGUAGES.en, [ok, ok, { what: 'Count', failed: true }])).toBe('used Python 3 times (1 failed): Read the log · Count')
+  expect(turnText(LANGUAGES['pt-BR'], [{ what: '', failed: false }])).toBe('usou o Python 1 vez')
+
+  const turns = [1, 2, 3].map(n => ({ id: `t${n}`, body: { kind: 'turn' as const, text: '' } }))
+  const waiting = { id: 'w', body: { kind: 'waiting' as const, what: '', detail: '' } }
+  expect(keepCards([waiting, ...turns], 2).map(c => c.id)).toEqual(['w', 't2', 't3'])
+})
+
+test('the person sees what Prime is doing and what it did', async ($, on) => {
+  let finish = (_: unknown) => {}
+  const { clock, placed } = engine(on, () => new Promise(resolve => (finish = resolve)))
+  const first = cell($, 'x = 1', 'Count the errors')
+  const band = await draw($, 'AbovePrompt', BAND)
+
+  while (!(await has(band, /now: Python: Count the errors/))) {
+    await Promise.resolve()
+  }
+
+  const during = await pane($, 'dock')
+  expect(await has(during, /^running$/)).toBe(true)
+  await during.unmount()
+  finish({ output: 'a\n42 errors\n', error: null, pending: 1, commands: ['cargo build'] })
+  await first
+  expect(await has(band, /last: Python: Count the errors · 42 errors/)).toBe(true)
+  expect(await has(band, /in the background: cargo build/)).toBe(true)
+  await band.unmount()
+
+  for (const surface of SURFACES) {
+    const ui = await pane($, 'dock', surface)
+    expect(await has(ui, /^Python: Count the errors$/)).toBe(true)
+    expect(await has(ui, /^42 errors$/)).toBe(true)
+    expect(await has(ui, /^Command: cargo build$/)).toBe(true)
+    expect(await has(ui, /^\d\d:\d\d$/)).toBe(true)
+    await ui.unmount()
+    const small = await pane($, 'widget', surface)
+    expect(await has(small, /✓ Python: Count the errors · 42 errors/)).toBe(true)
+    await small.unmount()
+  }
+
+  // The REPL is asked to watch the command: it never answers here.
+  await endTurn($, clock)
+  expect(placed).toHaveLength(1)
+
+  for (const surface of SURFACES) {
+    const ui = await draw($, 'Placed', { plugin: 'prime', id: placed[0] }, surface)
+    expect(await has(ui, /^used Python 1 time: Count the errors$/)).toBe(true)
+    await ui.unmount()
+  }
+})
+
+test('an answer that did not use Prime leaves no line', async ($, on) => {
+  const { clock, placed } = engine(on, () => ({ output: '1', error: null }))
+  await endTurn($, clock)
+  expect(placed).toEqual([])
+  await cell($, '1')
+  await endTurn($, clock)
+  await endTurn($, clock)
+  expect(placed).toHaveLength(1)
+})
+
+test('the panel tells the gates, the objective and why autonomous mode stopped', async ($, on) => {
+  const { clock } = engine(on, () => ({ ...fails('m1'), output: 'a\n2 tests failed' }))
+  await command($, 'objective', 'deliver the report')
+  await command($, 'gate', 'cargo test')
+  await command($, 'autonomous', '')
+  await endTurn($, clock)
+  await command($, 'autonomous', 'stop')
+  await command($, 'objective', 'clear')
+  const ui = await pane($, 'dock')
+  expect(await has(ui, /^Gate: cargo test$/)).toBe(true)
+  expect(await has(ui, /^2 tests failed$/)).toBe(true)
+  expect(await has(ui, /^Autonomous mode: deliver the report$/)).toBe(true)
+  expect(await has(ui, /^you asked to stop$/)).toBe(true)
+  expect(await has(ui, /^cleared$/)).toBe(true)
+  expect(await has(ui, /^running$/)).toBe(false)
+  await ui.unmount()
+})
+
+test('a closed line comes back only while Prime is working, and can be closed again', async ($, on) => {
+  on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Text', props: {}, children: [] }) as never)
+  const { clock, toasts } = await portuguese($, on, () => ({ output: '1', error: null }))
+  const isThere = async () => {
+    const ui = await draw($, 'AbovePrompt', BAND)
+    const found = await button(ui, 'close')
+    await ui.unmount()
+
+    return found
+  }
+  const close = async () => {
+    const ui = await draw($, 'AbovePrompt', BAND)
+    await ui.press({ key: 'close' })
+    await ui.unmount()
+  }
+
+  await close()
+  expect(toasts.at(-1)).toContain('só aparece enquanto o Prime trabalha')
+  expect(await isThere()).toBe(false)
+  await cell($, '1', 'Contar')
+  expect(await isThere()).toBe(true)
+  await endTurn($, clock)
+  expect(await isThere()).toBe(false)
+
+  await cell($, '1', 'Contar')
+  await close()
+  expect(toasts.at(-1)).toContain('fechada nesta sessão')
+  expect(await isThere()).toBe(false)
+  await endTurn($, clock)
+  await cell($, '1', 'Contar')
+  expect(await isThere()).toBe(false)
+  await endTurn($, clock)
+  await command($, 'prime', 'line')
+  expect(await isThere()).toBe(true)
 })
 
 /**

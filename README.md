@@ -29,7 +29,7 @@ In the terminal:
 claude plugin install prime --marketplace alexkads/claude-prime
 ```
 
-Open a new session. A line with **◆ Prime** appears above the prompt: the mod is on. It shows the autonomous mode, the gates, the flow and the objective, and its Panel button opens the same panel as `/prime`.
+Open a new session. A line with **◆ Prime** appears above the prompt: the mod is on. It shows what Prime is doing or the last thing it did, the autonomous mode, the gates, the flow and the objective. Its Panel button opens the same panel as `/prime`.
 
 ## First use
 
@@ -68,7 +68,7 @@ For a quick task, without an objective:
 | `/flow stop` and `/flow resume` | Stops for good, or continues a paused flow. |
 | `/refine [focus]` | Looks in the conversation for what is worth saving and proposes a small change. |
 | `/prime` | Opens the panel. `/prime reset` clears the Python variables. |
-| `/prime line` | Closes the line above the prompt, or brings it back. |
+| `/prime line` | Closes the line above the prompt, which then only appears while Prime is working, or brings it back for good. |
 | `/prime language [language]` | Says which language the mod speaks, or changes it. |
 
 You are the one who decides: Claude cannot create an objective or a gate, turn on autonomous mode or start a flow on its own.
@@ -77,10 +77,14 @@ The objective command is not called `/goal` because Claude Code already has a co
 
 ## What you see
 
-- **The line above the prompt** says that the mod is on and what it is doing. It has the Panel button and, in autonomous mode, Stop. You can close it: it stays closed in the next sessions, until `/prime line`. The rest keeps working, and the panel still has Stop.
-- **The panel** has the objective, the gates with the output of the one that failed, how much of each limit is used and the steps of the flow. From it you run the gates, stop autonomous mode and stop the flow. In the desktop app you can minimize it: it then shows only the essential.
-- **Cards in the conversation**, in autonomous mode: the result of the gates at the end of each turn, and what it is waiting for when something runs in the background. Closing an objective also leaves a card, with the proof of each requirement. They are for you: Claude does not read them, and they spend no tokens. The last 30 stay.
-- **A line under each Python cell** has the last thing it printed, so you do not need to open the cell.
+- **The line above the prompt** says that the mod is on, what it is doing now and the last thing it did. It has the Panel button and, in autonomous mode, Stop.
+  - If you close it, it only appears while Prime is working, in this session and in the next ones. `/prime line` brings it back for good.
+  - If you close it while Prime is working, it does not appear again in this session.
+  - The rest keeps working, and the panel still has Stop.
+- **A line at the end of each answer that used the Python of Prime** says how many times and for what.
+- **The panel** has the activity of the session, with the time and how each thing ended: the Python cells, the background commands, the gates, the objective, autonomous mode and the flows. It also has the objective, the gates with the output of the one that failed, how much of each limit is used and the steps of the flow. From it you run the gates, stop autonomous mode and stop the flow. In the desktop app you can minimize it: it then shows only the essential.
+- **Cards in the conversation**, in autonomous mode: the result of the gates at the end of each turn, and what it is waiting for when something runs in the background. Closing an objective also leaves a card, with the proof of each requirement. They are for you: Claude does not read them, and they spend no tokens. The last 30 stay, and so do the last 30 lines of answers.
+- **A line under each Python cell** has what it is for and the last thing it printed, so you do not need to open the cell.
 - **The right-click menu**, only in the desktop app: on a one-line command, "Add as gate"; on selected text, "Set as objective". They write the command in the prompt, and you send it.
 
 Each app paints all this its own way.
@@ -93,7 +97,7 @@ You closed the app or the terminal, and opened the same conversation with `claud
 | --- | --- |
 | The objective, open, paused or closed, with its proof | Autonomous mode: it is off until you send `/autonomous` |
 | The gates, in order, with their time and whether they passed the last time | The output of a gate that failed, and how many times it had failed |
-| The flow that was running, paused: `/flow resume` continues it | The variables of the persistent Python and the cards in the conversation |
+| The flow that was running, paused: `/flow resume` continues it | The variables of the persistent Python, the cards in the conversation and the activity of the panel |
 
 **Nothing runs because you opened the session.** A message says what came back, and `/prime` shows it. A gate only runs with `/gate run`, with the Run button, in autonomous mode, or when Claude asks to close the objective. It then runs for real, even if it had passed and no file has changed. A gate that was running when the session closed comes back as one that has not run.
 
@@ -154,7 +158,7 @@ Claude Code permissions still apply. If Claude needs your authorization for some
 
 ### Persistent Python
 
-Claude gets a Python where variables and functions stay between calls. It uses it to cross many files or read a large log. You do not have to do anything. The code goes through the normal Claude Code permission.
+Claude gets a Python where variables and functions stay between calls. It uses it to cross many files or read a large log. You do not have to do anything. Claude gives each cell a short title, and that is how Prime tells you what it is doing. The code goes through the normal Claude Code permission.
 
 ### Flows
 
@@ -189,6 +193,7 @@ At the end of a conversation, `/refine` asks Claude to look for a mistake that r
 
 | What you see | What to do |
 | --- | --- |
+| `/prime` exists, but there is no ◆ Prime line | You closed it. `/prime line` brings it back. |
 | There is no ◆ Prime line and `/prime` does not exist | Open a new session. Check with `claude plugin list` that the mod is enabled. |
 | "Flows need a small program…" | Check the internet and try again, or install [Rust](https://rustup.rs) so that the mod builds it. |
 | "…you have not approved its current files" | The flow comes from the project. Read what the card shows and use its button, or read the folder and use `/flow approve <name>`. |

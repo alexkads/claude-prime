@@ -1,6 +1,6 @@
 /** Everything a person reads, in English. The other languages have exactly these entries. */
 
-import type { Autonomous, Flow, Gate, Objective } from '../../types'
+import type { Activity, Autonomous, Flow, Gate, Objective } from '../../types'
 
 type Limit = { used: number; limit: number }
 type ChangeName = 'new' | 'changed' | 'removed' | 'same'
@@ -202,7 +202,30 @@ export const en = {
     refused: (request: string) => `Not approved. Nothing ran. To decide again: /flow run ${request}`,
   },
 
+  activity: {
+    title: 'Activity',
+    none: 'Nothing in this session yet. Claude uses the Python of Prime to cross many files or read a large log.',
+    kinds: {
+      python: 'Python',
+      command: 'Command',
+      gate: 'Gate',
+      objective: 'Objective',
+      autonomous: 'Autonomous mode',
+      flow: 'Flow',
+    } satisfies Record<Activity['kind'], string>,
+    running: 'running',
+    failed: 'failed',
+    unchanged: 'passed before, and nothing changed',
+    passed: 'passed',
+    cleared: 'cleared',
+    back: 'back from the last time',
+    exited: (code: number, seconds: number) => `exited with ${code} after ${seconds} s`,
+  },
+
   band: {
+    now: (text: string) => `now: ${text}`,
+    last: (text: string) => `last: ${text}`,
+    background: (commands: string) => `in the background: ${commands}`,
     ready: 'ready: /objective, /gate, /autonomous, /flow',
     autonomous: (p: Autonomous['phase'], round: number, rounds: number) =>
       `autonomous ${phase[p]}, round ${round} of ${rounds}`,
@@ -212,7 +235,8 @@ export const en = {
     objective: (s: Objective['status'], text: string) => `objective ${objectiveStatus[s]}: ${text}`,
     panel: 'Panel',
     close: 'Close',
-    closed: 'Line closed. To bring it back: /prime line',
+    closed: 'Line closed. It only appears while Prime is working. To always have it: /prime line',
+    hidden: 'Line closed in this session. In the next ones, it only appears while Prime is working. To always have it: /prime line',
     back: 'The line above the prompt is back.',
   },
 
@@ -223,6 +247,8 @@ export const en = {
   },
 
   card: {
+    usedPython: (n: number, failed: number) =>
+      `used Python ${count(n, 'time')}${failed > 0 ? ` (${failed} failed)` : ''}`,
     waitingFor: 'Waiting for',
     theFlow: (name: string) => `the flow ${name}`,
     theBackground: 'the background work',
