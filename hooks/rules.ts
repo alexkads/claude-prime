@@ -1,5 +1,5 @@
 import type { Messages } from './languages'
-import type { Activity, Approval, Autonomous, Budget, Card, CardBody, Flow, Gate, Limits, Notice, Objective, View } from '../types'
+import type { Activity, Approval, Autonomous, Budget, Card, CardBody, Flow, Gate, Limits, MetricsGroup, MetricsReport, Notice, Objective, StopWhy, View } from '../types'
 
 export const LIMITS: Limits = { rounds: 3, turns: 12, minutes: 30, tokens: 80_000 }
 /** What the question at the start of a session offers, next to no limit and to an amount that is typed. */
@@ -11,6 +11,8 @@ export const GATE_MINUTES = 5
 const MAX_GATE_MINUTES = 120
 /** Characters of what an activity says it is about. */
 const MAX_WHAT = 120
+/** Versions, each with each model, that `/prime metrics` shows. */
+const MAX_GROUPS = 6
 export const MAX_OBJECTIVE = 4000
 /** Evidence longer than this does not go in the copy of a session: every session shares one file of 4 MiB. */
 const MAX_EVIDENCE = 20_000
@@ -205,21 +207,21 @@ function isText(x: unknown): x is string {
   return typeof x === 'string' && x.trim() !== ''
 }
 
-export function exhaustedLimit(m: Messages, a: Autonomous, now: number): string | null {
+export function exhaustedLimit(m: Messages, a: Autonomous, now: number): { why: StopWhy; text: string } | null {
   if (a.rounds >= a.limits.rounds) {
-    return m.reasons.rounds(a.limits.rounds)
+    return { why: 'rounds', text: m.reasons.rounds(a.limits.rounds) }
   }
 
   if (a.turns >= a.limits.turns) {
-    return m.reasons.turns(a.turns, a.limits.turns)
+    return { why: 'turns', text: m.reasons.turns(a.turns, a.limits.turns) }
   }
 
   if (a.tokens >= a.limits.tokens) {
-    return m.reasons.tokens(a.tokens, a.limits.tokens)
+    return { why: 'tokens', text: m.reasons.tokens(a.tokens, a.limits.tokens) }
   }
 
   if (now - a.startedAt >= a.limits.minutes * 60_000) {
-    return m.reasons.minutes(a.limits.minutes)
+    return { why: 'minutes', text: m.reasons.minutes(a.limits.minutes) }
   }
 
   return null
@@ -512,4 +514,63 @@ export function clickedCommand(text: string): string {
   const command = text.trim().replace(/^\$\s+/, '')
 
   return command.includes('\n') ? '' : command
+}
+
+/** What `/prime metrics` shows: each version with each model, the one used last first. */
+export function metricsText(m: Messages, isOn: boolean, r: MetricsReport): string {
+  const groups = r.groups.slice(0, MAX_GROUPS).map(g => metricsGroup(m, g))
+
+  return [
+    isOn ? m.metrics.isOn : m.metrics.isOff,
+    ...(groups.length > 0 ? [...groups, m.metrics.compare, m.metrics.file(r.events, r.file)] : [m.metrics.empty]),
+  ].join('\n\n')
+}
+
+function metricsGroup(m: Messages, g: MetricsGroup): string {
+  const { objectives, autonomous, gates, flows, python, limit } = g
+  const tokens = (n: number | null) => (n === null ? null : m.metrics.tokens(shortNumber(n)))
+  const line = (name: string, parts: (string | false | null)[]) => `- ${name}: ${parts.filter(Boolean).join(' · ')}`
+  const why = (Object.entries(autonomous.why) as [StopWhy, number][])
+    .sort(([, a], [, b]) => b - a)
+    .map(([reason, n]) => `${m.metrics.why[reason]} ${n}`)
+
+  return [
+    `Prime ${g.version} · ${g.model} · ${m.metrics.sessions(g.sessions)}`,
+    objectives.total + objectives.refused > 0 &&
+      line(m.metrics.objectives, [
+        m.metrics.completed(objectives.completed, objectives.total),
+        tokens(objectives.tokens),
+        objectives.refused > 0 && m.metrics.refused(objectives.refused),
+      ]),
+    autonomous.total > 0 &&
+      line(m.metrics.autonomous, [
+        m.metrics.times(autonomous.total),
+        tokens(autonomous.tokens),
+        autonomous.rounds !== null && m.metrics.rounds(autonomous.rounds),
+        m.metrics.ended(why.join(', ')),
+      ]),
+    gates.total + gates.skipped + gates.errors > 0 &&
+      line(m.metrics.gates, [
+        m.metrics.ran(gates.total),
+        gates.first > 0 && m.metrics.first(gates.firstPassed, gates.first),
+        gates.seconds !== null && m.metrics.seconds(gates.seconds),
+        gates.skipped > 0 && m.metrics.skipped(gates.skipped),
+        gates.errors > 0 && m.metrics.errors(gates.errors),
+      ]),
+    flows.total + flows.paused > 0 &&
+      line(m.metrics.flows, [
+        m.metrics.completed(flows.completed, flows.total),
+        flows.failed > 0 && m.metrics.failed(flows.failed),
+        flows.paused > 0 && m.metrics.paused(flows.paused),
+      ]),
+    python.total > 0 &&
+      line('Python', [
+        m.metrics.times(python.total),
+        python.failed > 0 && m.metrics.failed(python.failed),
+        python.cut > 0 && m.metrics.cut(python.cut),
+      ]),
+    limit.reached > 0 && line(m.metrics.limit, [m.metrics.reached(limit.reached, limit.raised)]),
+  ]
+    .filter(Boolean)
+    .join('\n')
 }

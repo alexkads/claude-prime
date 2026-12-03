@@ -3,7 +3,7 @@ import type { EngineInterface, PromptOrigin, Register, Timer, TurnUsage } from '
 
 import { CHOICES, LANGUAGES, detect, languageOf } from './languages'
 import type { Choice, Messages } from './languages'
-import type { Activity, Approval, Autonomous, CardBody, Evidence, Gate, Notice, Objective, View } from '../types'
+import type { Activity, Approval, Autonomous, CardBody, Evidence, Gate, Metric, MetricsReport, Notice, Objective, StopWhy, View } from '../types'
 import {
   GATE_MINUTES,
   INSTRUCTIONS,
@@ -25,6 +25,7 @@ import {
   isRefusal,
   keepCards,
   lastLine,
+  metricsText,
   noticesText,
   openedBudget,
   openedSession,
@@ -120,6 +121,8 @@ let m: Messages = LANGUAGES.en
 /** Where the choice of the person is kept for the next sessions. */
 const LANGUAGE_KEY = 'language'
 const LINE_KEY = 'line'
+/** `on` when the person turned the metrics on. Anything else is off. */
+const METRICS_KEY = 'metrics'
 
 /** Before the id of a session, where its objective and gates are kept. Only the mod writes there. */
 const SESSION_KEY = 'session:'
@@ -148,6 +151,12 @@ let cells: { what: string; failed: boolean }[] = []
 
 let activities = 0
 
+/** The model of the conversation, for the metrics. */
+let model = ''
+
+/** The flow as the metrics last saw it: they keep each time it stops running, once. */
+let measuredFlow: { run: string; status: View['status']; at: number } | undefined
+
 /** Runs one thing at a time, in the order they were asked for. */
 function inOrder(): <T>(work: () => Promise<T>) => Promise<T> {
   let last: Promise<unknown> = Promise.resolve()
@@ -171,6 +180,9 @@ const inLimitOrder = inOrder()
 
 /** One save at a time, so that the last one is the one that stays. */
 const inSaveOrder = inOrder()
+
+/** One metric at a time, and the last ones before the session ends. */
+const inMetricOrder = inOrder()
 
 async function changeObjective($: EngineInterface, change: (o: Objective | null) => Objective | null): Promise<void> {
   await update($, objective, change)
@@ -344,6 +356,7 @@ async function askLimit($: EngineInterface): Promise<void> {
       { label: m.tokens.noLimit, value: null },
     ])
     await update($, budget, () => ({ limit, used: 0 }))
+    record($, { kind: 'limit', result: limit === null ? 'unlimited' : 'chosen', tokens: limit ?? 0 })
     await saveBudget($)
   } catch {
     // Closed, or nobody to ask (claude -p): the work goes on as without the question.
@@ -353,11 +366,14 @@ async function askLimit($: EngineInterface): Promise<void> {
 }
 
 async function askForMore($: EngineInterface, used: number, limit: number): Promise<boolean> {
+  record($, { kind: 'limit', result: 'reached', tokens: limit })
   const more = await askTokens<number | null | 'stop'>($, m.tokens.reached(shortNumber(used), shortNumber(limit)), [
     ...TOKEN_CHOICES.slice(0, 2).map(value => ({ label: m.tokens.more(m.tokens.amount(value)), value })),
     { label: m.tokens.noLimit, value: null },
     { label: m.tokens.stopHere, value: 'stop' },
   ]).catch(() => 'stop' as const)
+
+  record($, { kind: 'limit', result: more === 'stop' ? 'stopped' : 'raised', tokens: used })
 
   if (more !== 'stop') {
     await update($, budget, b => b && { ...b, limit: more === null ? null : b.used + more })
@@ -367,7 +383,7 @@ async function askForMore($: EngineInterface, used: number, limit: number): Prom
   }
 
   isOverLimit = true
-  await stop($, m.reasons.sessionTokens)
+  await stop($, 'sessionTokens', m.reasons.sessionTokens)
   // No await: pausing the flow cancels its subagents, and one of them may be waiting for this answer.
   detach($, interruptFlow($, m.flow.outOfTokens))
 
@@ -441,6 +457,84 @@ async function runGate($: EngineInterface, request: Record<string, unknown>): Pr
 
     text[piece.value.stream] += piece.value.text
   }
+}
+
+async function areMetricsOn($: EngineInterface): Promise<boolean> {
+  return (await $.store.get(METRICS_KEY).catch(() => undefined)) === 'on'
+}
+
+/**
+ * Keeps a metric on this computer, if the person turned them on. The choice is read every time: turned off in one
+ * session, it is off in all. It holds nothing up, and a failure never stops the work.
+ */
+function record($: EngineInterface, event: Metric): void {
+  const about = model
+  const session = $.session.id().catch(() => '')
+  void inMetricOrder(async () => {
+    if (await areMetricsOn($)) {
+      await python($, ['metrics.py'], { op: 'record', session: await session, model: about, event }, 10)
+    }
+  }).catch(() => undefined)
+}
+
+async function secondsSince($: EngineInterface, start: number): Promise<number> {
+  return Math.max(0, Math.round(((await $.clock.now()) - start) / 1000))
+}
+
+async function recordObjective($: EngineInterface, result: (Metric & { kind: 'objective' })['result']): Promise<void> {
+  record($, { kind: 'objective', result, tokens: (await read($, budget))?.used ?? 0 })
+}
+
+async function recordFlow($: EngineInterface, run: string, view: View): Promise<void> {
+  const { status } = view
+  const before = measuredFlow?.run === run ? measuredFlow : undefined
+
+  if (before?.status === status) {
+    return
+  }
+
+  const now = await $.clock.now()
+  measuredFlow = { run, status, at: now }
+
+  if (status !== 'running') {
+    record($, {
+      kind: 'flow',
+      result: status,
+      seconds: before?.status === 'running' ? await secondsSince($, before.at) : 0,
+      steps: view.steps.length,
+      failed: view.steps.filter(s => s.progress === 'failed').length,
+    })
+  }
+}
+
+async function metricsCommand($: EngineInterface, text: string, isUser: boolean): Promise<string> {
+  if (text && !isUser) {
+    return m.userOnly
+  }
+
+  if (text === 'on') {
+    await $.store.set(METRICS_KEY, 'on')
+
+    return m.metrics.on
+  }
+
+  if (text === 'off') {
+    await $.store.delete(METRICS_KEY)
+
+    return m.metrics.off
+  }
+
+  if (text === 'clear') {
+    await inMetricOrder(() => python($, ['metrics.py'], { op: 'clear' }, 10))
+
+    return m.metrics.cleared
+  }
+
+  if (text) {
+    return m.metrics.unknown(text)
+  }
+
+  return metricsText(m, await areMetricsOn($), await inMetricOrder(() => python<MetricsReport>($, ['metrics.py'], { op: 'report' }, 30)))
 }
 
 /** Writes down what Prime did. It is only for the eyes: without it, the work goes on the same. */
@@ -620,7 +714,7 @@ function stopWaiting(): boolean {
 
 function goOn($: EngineInterface): void {
   if (stopWaiting() && !inTurn) {
-    void advance($).catch(error => stop($, messageOf(error)))
+    void advance($).catch(error => stop($, 'error', messageOf(error)))
   }
 }
 
@@ -651,17 +745,22 @@ async function runGates(
 ): Promise<Gate | undefined> {
   const cwd = await $.session.cwd()
 
-  for (const { command, minutes = GATE_MINUTES, passed, fingerprint } of await read($, gates)) {
+  for (const { command, minutes = GATE_MINUTES, passed, fingerprint, failures } of await read($, gates)) {
     // A gate that failed always runs again: what was fixed may be outside Git (.env, a database, node_modules).
     const previous = passed === true && !again ? fingerprint : null
     await update($, running, () => command)
     checking = command
     await save($)
     const id = await note($, 'gate', command, 'running')
+    const startedAt = await $.clock.now()
+    const measure = async (result: (Metric & { kind: 'gate' })['result']) =>
+      record($, { kind: 'gate', result, seconds: await secondsSince($, startedAt), attempt: failures + 1, autonomous: counts })
     const r = await runGate($, { command, cwd, timeout: minutes * 60, previous }).catch(async (error: unknown) => {
       await settle($, { id }, 'failed', messageOf(error))
+      await measure('error')
       throw error
     })
+    await measure(r.skipped ? 'skipped' : r.passed ? 'passed' : 'failed')
     let updated: Gate | undefined
     checking = null
     await changeGates($, list =>
@@ -720,7 +819,7 @@ async function fillPrompt($: EngineInterface, text: string): Promise<void> {
   }
 }
 
-async function stop($: EngineInterface, reason: string): Promise<boolean> {
+async function stop($: EngineInterface, why: StopWhy, reason: string): Promise<boolean> {
   let wasOn = false
   await update($, autonomous, a => {
     wasOn = a !== null && a.phase !== 'stopped'
@@ -733,9 +832,16 @@ async function stop($: EngineInterface, reason: string): Promise<boolean> {
     redraw?.cancel()
     redraw = undefined
     $.ui.status(undefined)
-    const isDone = reason === m.reasons.everyGatePassed || reason === m.reasons.objectiveCompleted
+    const isDone = why === 'everyGatePassed' || why === 'objectiveCompleted'
     await settle($, { kind: 'autonomous' }, isDone ? 'done' : 'stopped', reason)
     $.ui.toast(m.autonomous.stoppedBecause(reason))
+    const a = await read($, autonomous)
+
+    if (a) {
+      const { rounds, turns, tokens } = a
+      const total = (await read($, gates)).length
+      record($, { kind: 'autonomous', why, rounds, turns, tokens, seconds: await secondsSince($, a.startedAt), gates: total })
+    }
   }
 
   return wasOn
@@ -746,7 +852,7 @@ async function send($: EngineInterface, text: string): Promise<void> {
   const r = await $.prompt.submit({ text })
 
   if (r.drop !== undefined) {
-    await stop($, m.reasons.notAccepted(r.drop))
+    await stop($, 'notAccepted', m.reasons.notAccepted(r.drop))
 
     return
   }
@@ -769,7 +875,7 @@ async function afterTurn($: EngineInterface, turns: number, tokens: number): Pro
   }
 
   if ((await read($, objective))?.status === 'completed') {
-    await stop($, m.reasons.objectiveCompleted)
+    await stop($, 'objectiveCompleted', m.reasons.objectiveCompleted)
 
     return
   }
@@ -817,7 +923,7 @@ async function advance($: EngineInterface): Promise<void> {
   }
 
   if (list.length > 0 && !failed && currentObjective?.status !== 'active') {
-    await stop($, m.reasons.everyGatePassed)
+    await stop($, 'everyGatePassed', m.reasons.everyGatePassed)
     await show(m.card.ended)
 
     return
@@ -825,13 +931,13 @@ async function advance($: EngineInterface): Promise<void> {
 
   const exhausted =
     failed && failed.failures > RETRIES
-      ? m.reasons.gate(failed.command, failed.failures)
+      ? { why: 'gate' as const, text: m.reasons.gate(failed.command, failed.failures) }
       : exhaustedLimit(m, a, await $.clock.now())
 
   if (exhausted) {
-    await stop($, exhausted)
-    await show(m.card.stopped(exhausted))
-    await send($, m.prompt.closing(exhausted))
+    await stop($, exhausted.why, exhausted.text)
+    await show(m.card.stopped(exhausted.text))
+    await send($, m.prompt.closing(exhausted.text))
 
     return
   }
@@ -893,6 +999,7 @@ async function step($: EngineInterface, run: string, event: Record<string, unkno
 
 async function apply($: EngineInterface, run: string, r: StepResult): Promise<void> {
   await update($, flow, f => (f?.run === run ? { ...f, view: r.view } : f))
+  await recordFlow($, run, r.view)
 
   if ((await read($, flow))?.run !== run) {
     return
@@ -1273,6 +1380,16 @@ export const register: Register = on => {
     const cell = { what: cellTitle(title, code), failed: false }
     cells.push(cell)
     const id = await note($, 'python', cell.what, 'running')
+    const startedAt = await $.clock.now()
+    const measure = async (result: (Metric & { kind: 'python' })['result'], characters = 0, cut = false) =>
+      record($, {
+        kind: 'python',
+        result,
+        seconds: await secondsSince($, startedAt),
+        characters,
+        cut,
+        subagent: e.agentId !== undefined,
+      })
     const end = (error: string | null | undefined, output: string) => {
       cell.failed = Boolean(error)
 
@@ -1308,10 +1425,12 @@ export const register: Register = on => {
         .join('\n')
 
       await end(r.error, r.output)
+      await measure(r.error ? 'failed' : 'done', text.length, Boolean(r.file))
 
       return r.error ? { deny: text } : { result: text || '(no output)' }
     } catch (error) {
       await end(messageOf(error), '')
+      await measure('error')
 
       return { deny: messageOf(error) }
     }
@@ -1337,6 +1456,8 @@ export const register: Register = on => {
       const failed = await checkGates($)
 
       if (failed) {
+        await recordObjective($, 'refused')
+
         return { deny: `The objective stays open: the gate \`${failed.command}\` failed.\n${failed.output}` }
       }
     } catch (error) {
@@ -1345,6 +1466,7 @@ export const register: Register = on => {
 
     await changeObjective($, o => (o?.status === 'active' ? { ...o, status: 'completed' as const, evidence } : o))
     justClosed = true
+    await recordObjective($, 'completed')
     await note($, 'objective', (await read($, objective))?.text ?? '', 'done', m.objective.status.completed)
 
     return { result: 'Objective completed.' }
@@ -1468,6 +1590,7 @@ export const register: Register = on => {
 
       if (cleared) {
         await note($, 'objective', cleared.text, 'stopped', m.activity.cleared)
+        await recordObjective($, 'cleared')
       }
 
       return { text: m.objective.cleared }
@@ -1495,6 +1618,7 @@ export const register: Register = on => {
 
     await changeObjective($, () => ({ text, status: 'active' as const, evidence: [] }))
     await note($, 'objective', text, 'done', m.objective.status.active)
+    await recordObjective($, 'created')
 
     return { text: m.objective.set(text) }
   })
@@ -1565,7 +1689,7 @@ export const register: Register = on => {
     }
 
     if (e.args.trim() === 'stop') {
-      return { text: (await stop($, m.reasons.asked)) ? m.autonomous.stopped : m.autonomous.wasOff }
+      return { text: (await stop($, 'asked', m.reasons.asked)) ? m.autonomous.stopped : m.autonomous.wasOff }
     }
 
     const request = parseRequest(m, e.args)
@@ -1606,7 +1730,7 @@ export const register: Register = on => {
     void $.ui.open({ id: PANE, title: 'Prime' })
     const text = initialText(m, request.task, currentObjective, await read($, gates))
     // In a timer: inside command.run the engine refuses prompt.submit, which would wait for this command to end.
-    $.clock.after(0, () => void send($, text).catch(error => stop($, messageOf(error))))
+    $.clock.after(0, () => void send($, text).catch(error => stop($, 'error', messageOf(error))))
     const { rounds, turns, minutes, tokens } = request.limits
 
     return { text: m.autonomous.started(rounds, turns, minutes, tokens) }
@@ -1634,6 +1758,10 @@ export const register: Register = on => {
 
     if (action === 'tokens') {
       return { text: await tokensCommand($, rest.join(' '), isFromUser(e.origin)) }
+    }
+
+    if (action === 'metrics') {
+      return { text: await metricsCommand($, rest.join(' '), isFromUser(e.origin)) }
     }
 
     if (action === 'line') {
@@ -1685,6 +1813,10 @@ export const register: Register = on => {
   })
 
   on('turn.step', async function* ($, e, next) {
+    if (e.agentId === undefined) {
+      model = e.model
+    }
+
     if (!(await mayAskModel($))) {
       const answer = m.tokens.stopped
       yield { kind: 'text', index: 0, text: answer }
@@ -1754,16 +1886,17 @@ export const register: Register = on => {
       const tokens = Math.max(0, newTokens(e.usage) - again) + subagentTokens
       subagentTokens = 0
       // No await: the gates can take minutes and must not hold the end of the turn.
-      void afterTurn($, turns, tokens).catch(error => stop($, messageOf(error)))
+      void afterTurn($, turns, tokens).catch(error => stop($, 'error', messageOf(error)))
     } else {
-      await stop($, e.reason === 'aborted' ? m.reasons.interrupted : m.reasons.turnError)
+      const why = e.reason === 'aborted' ? 'interrupted' : 'turnError'
+      await stop($, why, m.reasons[why])
     }
 
     return result
   })
 
   on('session.stop', async ($, e, next) => {
-    await stop($, m.reasons.pressedStop)
+    await stop($, 'pressedStop', m.reasons.pressedStop)
     detach($, stopFlow($, m.reasons.pressedStop))
 
     return next(e)
@@ -1772,9 +1905,11 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     await Promise.allSettled([
       shutDownRepl($, e.sessionId),
-      stop($, m.reasons.sessionEnded),
+      stop($, 'sessionEnded', m.reasons.sessionEnded),
       interruptFlow($),
     ])
+    // What has just ended is still being written.
+    await inMetricOrder(async () => undefined)
 
     return next(e)
   })
@@ -1808,7 +1943,7 @@ export const register: Register = on => {
           </Text>
         </Box>
         <Button key="panel" label={m.band.panel} onPress={async () => void (await $.ui.open({ id: PANE, title: 'Prime' }))} />
-        {isOn && <Button key="stop" label={m.autonomous.stop} onPress={async () => void (await stop($, m.reasons.asked))} />}
+        {isOn && <Button key="stop" label={m.autonomous.stop} onPress={async () => void (await stop($, 'asked', m.reasons.asked))} />}
         <Button
           key="close"
           role="dismiss"
@@ -1842,7 +1977,7 @@ export const register: Register = on => {
       ? widget(m, ui, status)
       : panel(m, ui, status, {
           runGates: () => runGatesNow($),
-          stop: async () => void (await stop($, m.reasons.asked)),
+          stop: async () => void (await stop($, 'asked', m.reasons.asked)),
           stopFlow: async () => void (await stopFlow($, m.reasons.asked)),
         })
   })

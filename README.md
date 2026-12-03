@@ -69,6 +69,7 @@ For a quick task, without an objective:
 | `/refine [focus]` | Looks in the conversation for what is worth saving and proposes a small change. |
 | `/prime` | Opens the panel. `/prime reset` clears the Python variables. |
 | `/prime tokens [amount]` | Says how many tokens the session has used, or changes its limit: `/prime tokens 300k`. `/prime tokens off` takes the limit away. |
+| `/prime metrics` | Sums up how the mod has been doing, if you turned that on. Also `/prime metrics on`, `/prime metrics off` and `/prime metrics clear`. |
 | `/prime line` | Closes the line above the prompt, which then only appears while Prime is working, or brings it back for good. |
 | `/prime language [language]` | Says which language the mod speaks, or changes it. |
 
@@ -196,13 +197,24 @@ To create your own, see [How to create a flow](docs/FLOWS.md).
 
 At the end of a conversation, `/refine` asks Claude to look for a mistake that repeated, a correction of yours or something that worked. Claude proposes where to save it: memory, a skill, an agent or `CLAUDE.md`. The request tells Claude to write directly only to memory, and to wait for your OK for the rest.
 
+### Metrics
+
+To know whether a version of the mod works better than the one before, turn on the metrics with `/prime metrics on`. They are off until you do it, and Claude cannot turn them on.
+
+- **What is kept:** how many objectives were completed, whether gates passed and how long they took, why autonomous mode stopped, how flows ended, whether Python cells failed, and what happened at the limit of tokens. Each line also has the time, the version of the mod, the model and a code that groups the events of a session.
+- **What is never kept:** your messages, objectives, code, commands, outputs, names of flows or projects, and paths.
+- **Where:** only on your computer, in the data folder of the mod, in a file that only your user can read. `/prime metrics` says which one. Past 5 MB, the oldest part goes away.
+- **To stop:** `/prime metrics off` stops it in every session, the open ones included. `/prime metrics clear` deletes what was kept.
+
+`/prime metrics` shows each version with each model apart. Different work gives different numbers, so compare versions only with many sessions. To know whether the mod is better than no mod, do the same task with it and without it.
+
 ## Safety and cost
 
 - **Gates and the Python steps of a flow run without asking for permission.** That is why only you can start them.
 - **The objective and the gates are kept on your computer**, in the Claude Code folder (`~/.claude/plugins/store`), in a file that only your user can read. They are never read from the project, so a repository cannot bring a gate with it. Whoever can write in that folder can also change the code of your mods: do not give Claude permission to write there.
 - **A flow that comes from the project only runs after you approve it.** `/flow run` shows its steps, its files and what changed since your last approval, with a button that approves exactly those files and runs the flow. When a file cannot be shown whole, there is no button: read the folder in `.claude/flows` and use `/flow approve <name>`. If any file of the flow changes, it needs your approval again. The approval covers the folder of the flow, not other files of the project that its Python imports.
 - **Autonomous mode and flows spend tokens from your account**, like any conversation. Start with the default limits, and with a limit of tokens for the session.
-- **The mod does not collect or send usage data.** It only uses the internet to install, to update and, on the first flow, to download its program from the releases of this repository. The mod only runs it if it matches the SHA-256 that came with the mod.
+- **The mod never sends usage data.** It also keeps none, unless you turn on the [metrics](#metrics), which stay on your computer. It only uses the internet to install, to update and, on the first flow, to download its program from the releases of this repository. The mod only runs it if it matches the SHA-256 that came with the mod.
 
 ## Common problems
 

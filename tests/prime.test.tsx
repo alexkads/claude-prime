@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, TurnUsage } from 'claude-code'
 
 import { detect, LANGUAGES, languageOf } from '../hooks/languages'
-import { cellLine, cellTitle, keepCards, openedBudget, openedSession, parseGate, parseRequest, parseTokens, turnText } from '../hooks/rules'
+import { cellLine, cellTitle, keepCards, metricsText, openedBudget, openedSession, parseGate, parseRequest, parseTokens, turnText } from '../hooks/rules'
 
 type Call = { script: string; request: Record<string, unknown> }
 
@@ -1635,4 +1635,139 @@ test('the limit comes back with the session, and another session is asked', asyn
   await say($, 'hi')
   await request($, 'e3', 0)
   expect(questions).toHaveLength(2)
+})
+
+const kept = (calls: Call[]) => calls.filter(c => c.script === 'metrics.py' && c.request.op === 'record').map(c => c.request)
+
+test('the metrics are off until the person turns them on, and off again in every session', async ($, on) => {
+  const { calls, clock } = engine(on, () => passes)
+  mock.store(on)
+  await command($, 'gate', 'true')
+  await command($, 'gate', 'run')
+  await clock.settle()
+  expect(calls.some(c => c.script === 'metrics.py')).toBe(false)
+
+  const fromPlugin = { command: 'prime', origin: { kind: 'plugin' }, presentation: SCREEN }
+  expect((await $.command.run({ ...fromPlugin, args: 'metrics on' } as never)).text).toBe(LANGUAGES.en.userOnly)
+  await command($, 'gate', 'run')
+  await clock.settle()
+  expect(kept(calls)).toEqual([])
+
+  expect((await command($, 'prime', 'metrics on')).text).toContain('nothing is sent')
+  await command($, 'gate', 'run')
+  await clock.settle()
+  expect(kept(calls)).toHaveLength(1)
+
+  await command($, 'prime', 'metrics off')
+  await command($, 'gate', 'run')
+  await clock.settle()
+  expect(kept(calls)).toHaveLength(1)
+  expect((await command($, 'prime', 'metrics maybe')).text).toContain('"maybe"')
+})
+
+test('the metrics have what happened, and no text of the person', async ($, on) => {
+  let passing = false
+  const { calls, clock } = engine(on, c => {
+    if (c.script === 'repl.py run') {
+      return { output: 'secret-output', error: null, file: '/secret/file' }
+    }
+
+    return c.script === 'gate.py' ? (passing ? passes : { ...fails('m1'), output: 'secret-failure' }) : {}
+  })
+  mock.store(on)
+  await command($, 'prime', 'metrics on')
+  await command($, 'objective', 'secret-objective')
+  await command($, 'gate', 'secret-gate')
+  await command($, 'autonomous', 'secret-task')
+  await $.tool.call({ tool: 'mcp__prime__python', code: 'secret-code', title: 'secret-title' } as never)
+  await endTurn($, clock)
+  const complete = () =>
+    $.tool.call({
+      tool: 'mcp__prime__objective',
+      action: 'complete',
+      evidence: [{ requirement: 'secret-requirement', proof: 'secret-proof' }],
+    } as never)
+  await complete()
+  passing = true
+  await complete()
+  await endTurn($, clock)
+
+  expect(kept(calls).map(r => r.event)).toEqual([
+    { kind: 'objective', result: 'created', tokens: 0 },
+    { kind: 'python', result: 'done', seconds: 0, characters: expect.any(Number), cut: true, subagent: false },
+    { kind: 'gate', result: 'failed', seconds: 0, attempt: 1, autonomous: true },
+    { kind: 'gate', result: 'failed', seconds: 0, attempt: 2, autonomous: false },
+    { kind: 'objective', result: 'refused', tokens: expect.any(Number) },
+    { kind: 'gate', result: 'passed', seconds: 0, attempt: 2, autonomous: false },
+    { kind: 'objective', result: 'completed', tokens: expect.any(Number) },
+    { kind: 'autonomous', why: 'objectiveCompleted', rounds: 1, turns: 2, tokens: expect.any(Number), seconds: 0, gates: 1 },
+  ])
+  expect(JSON.stringify(kept(calls))).not.toContain('secret')
+})
+
+test('the metrics keep each end of a flow once, and the choices about the limit of tokens', async ($, on) => {
+  person(on, ['200k'])
+  const { calls, clock } = engine(on, c => {
+    if (c.script !== 'flow.py') {
+      return {}
+    }
+
+    if (c.request.op === 'start') {
+      return { ...answer('running'), run: '/data/1' }
+    }
+
+    return answer((c.request.event as { type: string }).type === 'resume' ? 'running' : 'stopped')
+  })
+  mock.store(on)
+  await command($, 'prime', 'metrics on')
+  await say($, 'hi')
+  await request($, 'm1', 0)
+  await command($, 'flow', 'run sample')
+  await command($, 'flow', 'stop')
+  await command($, 'flow', 'stop')
+  await clock.settle()
+  expect(kept(calls).map(r => r.event)).toEqual([
+    { kind: 'limit', result: 'chosen', tokens: 200_000 },
+    { kind: 'flow', result: 'stopped', seconds: 0, steps: 1, failed: 0 },
+  ])
+  expect(kept(calls)[0]).toEqual(expect.objectContaining({ session: 's1', model: 'm' }))
+})
+
+test('a failure to keep a metric never stops the work', async ($, on) => {
+  const { clock } = engine(on, c => {
+    if (c.script === 'metrics.py') {
+      throw new Error('the disk is full')
+    }
+
+    return passes
+  })
+  mock.store(on)
+  await command($, 'prime', 'metrics on')
+  await command($, 'gate', 'true')
+  expect((await command($, 'gate', 'run')).text).toContain('passed')
+  await clock.settle()
+})
+
+test('/prime metrics sums up each version in the language of the person', () => {
+  const group = {
+    version: '0.12.0',
+    model: 'claude-opus-5-5',
+    sessions: 4,
+    objectives: { total: 5, completed: 3, refused: 1, tokens: 84_000 },
+    autonomous: { total: 3, why: { rounds: 1, everyGatePassed: 2 }, tokens: 50_000, rounds: 2 },
+    gates: { total: 9, first: 4, firstPassed: 3, skipped: 2, errors: 0, seconds: 12 },
+    flows: { total: 0, completed: 0, failed: 0, paused: 0 },
+    python: { total: 40, failed: 3, cut: 5 },
+    limit: { reached: 0, raised: 0 },
+  }
+  const text = metricsText(LANGUAGES['pt-BR'], true, { file: '/data/metrics.jsonl', events: 61, groups: [group] })
+  expect(text).toContain('Prime 0.12.0 · claude-opus-5-5 · 4 sessões')
+  expect(text).toContain('- Objetivos: 3 de 5 concluídos · 84k tokens cada · 1 vez um portão não deixou fechar')
+  expect(text).toContain('terminou por: todos os portões passaram 2, limite de rodadas 1')
+  expect(text).toContain('3 de 4 passaram na primeira tentativa')
+  expect(text).not.toContain('Fluxos')
+
+  for (const m of Object.values(LANGUAGES)) {
+    expect(metricsText(m, false, { file: '', events: 0, groups: [] })).toBe(`${m.metrics.isOff}\n\n${m.metrics.empty}`)
+  }
 })

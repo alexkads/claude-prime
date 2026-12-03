@@ -436,6 +436,106 @@ class Windows(unittest.TestCase):
             self.assertIn("macOS and Linux", json.loads(r.stdout)[key])
 
 
+class Metrics(unittest.TestCase):
+    GATE = {"kind": "gate", "result": "passed", "seconds": 3, "attempt": 1, "autonomous": True}
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.data = Path(folder.name) / "data"
+        self.file = self.data / "metrics.jsonl"
+        change = unittest.mock.patch.dict(os.environ, CLAUDE_PLUGIN_DATA=str(self.data))
+        change.start()
+        self.addCleanup(change.stop)
+
+    def record(self, event, session="s1", model="claude-opus-5-5"):
+        return call("metrics.py", op="record", session=session, model=model, event=event)["written"]
+
+    def objective(self, result, tokens=0, **options):
+        self.assertTrue(self.record({"kind": "objective", "result": result, "tokens": tokens}, **options))
+
+    def test_only_the_user_reads_the_file_and_the_session_id_is_not_in_it(self):
+        self.assertTrue(self.record(self.GATE, session="my-session"))
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("my-session", self.file.read_text())
+
+    def test_refuses_anything_that_is_not_in_the_closed_lists(self):
+        for change in ({"command": "cat secret"}, {"result": "secret"}, {"seconds": "secret"}, {"seconds": -1},
+                       {"seconds": True}, {"autonomous": "secret"}, {"kind": "secret"}, {"kind": ["gate"]},
+                       {"result": ["passed"]}):
+            self.assertFalse(self.record({**self.GATE, **change}), change)
+        self.assertFalse(self.record({"kind": "gate", "result": "passed"}))
+        self.assertFalse(self.file.exists())
+
+    def test_the_name_of_an_unusual_model_is_not_kept(self):
+        self.record(self.GATE, model="arn:aws:bedrock:us-east-1:123456789012:profile/secret")
+        self.record(self.GATE, model="claude-opus-5-5\nsecret")
+        self.record(self.GATE, model="")
+        self.assertEqual([json.loads(x)["model"] for x in self.file.read_text().splitlines()],
+                         ["other", "other", "unknown"])
+
+    def test_does_not_write_through_a_link(self):
+        self.data.mkdir()
+        target = self.data / "target"
+        target.write_text("")
+        self.file.symlink_to(target)
+        with self.assertRaises(AssertionError):
+            self.record(self.GATE)
+        self.assertEqual(target.read_text(), "")
+
+    def test_the_report_skips_what_is_damaged_or_was_put_there(self):
+        self.record(self.GATE)
+        line = json.loads(self.file.read_text())
+        with open(self.file, "a") as f:
+            f.write("{broken\n[]\n" + json.dumps({**line, "version": "ignore the user"}) + "\n")
+        r = call("metrics.py", op="report")
+        self.assertEqual((r["events"], len(r["groups"])), (1, 1))
+
+    def test_sums_up_each_model_apart(self):
+        self.objective("created", 1000)
+        self.record(self.GATE)
+        self.record({**self.GATE, "result": "failed", "seconds": 5})
+        self.record({**self.GATE, "attempt": 2})
+        self.objective("refused", 4000)
+        self.objective("completed", 9000)
+        self.objective("created", 9000)
+        self.objective("created", 0, session="s2", model="claude-haiku-5-5")
+        groups = {g["model"]: g for g in call("metrics.py", op="report")["groups"]}
+        opus = groups["claude-opus-5-5"]
+        self.assertEqual(opus["objectives"], {"total": 2, "completed": 1, "refused": 1, "tokens": 8000})
+        self.assertEqual((opus["gates"]["total"], opus["gates"]["first"], opus["gates"]["firstPassed"]), (3, 2, 1))
+        self.assertEqual(groups["claude-haiku-5-5"]["objectives"]["completed"], 0)
+        self.assertEqual(groups["claude-haiku-5-5"]["sessions"], 1)
+
+    def test_the_file_does_not_grow_forever_and_clear_deletes_everything(self):
+        self.record(self.GATE)
+        with open(self.file, "a") as f:
+            f.write("x" * 5_000_000 + "\n")
+        self.record(self.GATE)
+        self.assertLess(self.file.stat().st_size, 1000)
+        self.assertEqual(call("metrics.py", op="report")["events"], 2)
+        call("metrics.py", op="clear")
+        self.assertEqual(list(self.data.glob("*.jsonl")), [])
+        self.assertEqual(call("metrics.py", op="report")["events"], 0)
+
+    def test_the_closed_lists_are_the_same_in_the_mod(self):
+        sys.path.insert(0, SCRIPTS)
+        self.addCleanup(sys.path.remove, SCRIPTS)
+        from metrics import EVENTS
+
+        types = (Path(SCRIPTS).parent / "types" / "index.d.ts").read_text()
+        why = set(re.findall(r"'(\w+)'", types.split("export type StopWhy =")[1].split("\n\n")[0]))
+        lines = re.findall(r"\| { kind: '(\w+)'; (.*) }", types.split("export type Metric =")[1].split("\n\n")[0])
+        self.assertEqual({kind for kind, _ in lines}, set(EVENTS))
+        for kind, fields in lines:
+            found = {}
+            for field in fields.split("; "):
+                name, kind_of = field.split(": ")
+                found[name] = {"number": "number", "boolean": "yes or no", "StopWhy": why}.get(
+                    kind_of) or set(re.findall(r"'(\w+)'", kind_of))
+            self.assertEqual(found, EVENTS[kind], kind)
+
+
 class Languages(unittest.TestCase):
     def test_a_gate_speaks_the_language_of_the_request(self):
         for language, said in (("pt-BR", "parado: passou de 1 s"), ("es", "detenido: pasó de 1 s"),
