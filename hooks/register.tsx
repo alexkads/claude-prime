@@ -51,6 +51,8 @@ const MAX_ACTIVITY = 50
 const REDRAW = 30_000
 /** How long autonomous mode waits for a background command before it goes on: a server never ends. */
 const BACKGROUND_WAIT = 10 * 60_000
+/** How long the first question about tokens holds the work: the person may have sent the task and left. */
+const ANSWER_WAIT = 60_000
 const CELL_TIMEOUT = 120
 const MAX_CELL_TIMEOUT = 540
 
@@ -350,19 +352,43 @@ function mayAskModel($: EngineInterface): Promise<boolean> {
 }
 
 async function askLimit($: EngineInterface): Promise<void> {
-  try {
-    const limit = await askTokens<number | null>($, m.tokens.question, [
-      ...TOKEN_CHOICES.map(value => ({ label: m.tokens.amount(value), value })),
-      { label: m.tokens.noLimit, value: null },
-    ])
-    await update($, budget, () => ({ limit, used: 0 }))
-    record($, { kind: 'limit', result: limit === null ? 'unlimited' : 'chosen', tokens: limit ?? 0 })
-    await saveBudget($)
-  } catch {
+  // Autonomous mode has its own limit of tokens, and is there so that nobody has to be around.
+  if (!isAutonomousOn(await read($, autonomous))) {
+    let timer: Timer | undefined
+    const timeout = new Promise<false>(resolve => {
+      timer = $.clock.after(ANSWER_WAIT, () => resolve(false))
+    })
     // Closed, or nobody to ask (claude -p): the work goes on as without the question.
-    await update($, budget, b => b ?? { limit: null, used: 0 })
+    const isChosen = await Promise.race([chooseLimit($).catch(() => false), timeout])
+    timer?.cancel()
+
+    if (isChosen) {
+      return
+    }
+
     $.ui.toast(m.tokens.notChosen)
   }
+
+  await update($, budget, b => b ?? { limit: null, used: 0 })
+}
+
+/** The engine cannot close the question, so an answer may come after the work went on: it counts from then on. */
+async function chooseLimit($: EngineInterface): Promise<boolean> {
+  const session = await $.session.id()
+  const limit = await askTokens<number | null>($, m.tokens.question, [
+    ...TOKEN_CHOICES.map(value => ({ label: m.tokens.amount(value), value })),
+    { label: m.tokens.noLimit, value: null },
+  ])
+
+  if ((await $.session.id()) !== session) {
+    return false
+  }
+
+  await update($, budget, b => ({ limit, used: b?.used ?? 0 }))
+  record($, { kind: 'limit', result: limit === null ? 'unlimited' : 'chosen', tokens: limit ?? 0 })
+  await saveBudget($)
+
+  return true
 }
 
 async function askForMore($: EngineInterface, used: number, limit: number): Promise<boolean> {

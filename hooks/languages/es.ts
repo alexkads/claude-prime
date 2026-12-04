@@ -273,7 +273,7 @@ export const es: Messages = {
     title: 'Tokens de la sesión',
     header: 'Tokens',
     question:
-      '¿Cuántos tokens nuevos puede gastar esta sesión? Cuenta la conversación, los subagentes y los flujos. Al llegar ahí, Prime se detiene y pregunta. Para otra cantidad, escríbela: 300 mil, por ejemplo.',
+      '¿Cuántos tokens nuevos puede gastar esta sesión? Cuenta la conversación, los subagentes y los flujos. Al llegar ahí, Prime se detiene y pregunta. Para otra cantidad, escríbela: 300 mil, por ejemplo. Sin respuesta en 1 minuto, el trabajo sigue sin límite.',
     amount: n => (n < 1_000_000 ? `${n / 1000} mil` : n === 1_000_000 ? '1 millón' : `${n / 1_000_000} millones`),
     noLimit: 'Sin límite',
     notUnderstood: question => `Eso no es una cantidad de tokens. Escribe algo como 300 mil o 1,5M. ${question}`,

@@ -144,6 +144,8 @@ A gate passes when the command exits with code 0. In a Git project, a gate that 
 
 In your first message, before Claude begins, Prime asks how many new tokens the session may use. Choose one of the amounts, type another, such as `300k`, or choose no limit. If you close the question, the session has no limit.
 
+Nobody has to be there: with no answer in 1 minute, the work goes on with no limit, and an answer that comes later counts from then on. If the session begins with `/autonomous`, which has its own limit of tokens, there is no question. `/prime tokens 300k` sets a limit at any time.
+
 It counts the conversation, the subagents, autonomous mode and the flows. When the session gets to the limit, Prime asks again before anything else goes to Claude:
 
 - **More tokens, or no limit**: the work goes on from where it was.
