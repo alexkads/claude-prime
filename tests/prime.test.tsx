@@ -1592,7 +1592,7 @@ test('closing the first question leaves the session without a limit, and /prime 
 
 test('stopping at the limit also stops autonomous mode and pauses the flow', async ($, on) => {
   const events: { type: string; reason?: string }[] = []
-  person(on, ['1k', 'x', null])
+  const questions = person(on, [null])
   const { sent, clock } = engine(
     on,
     c => {
@@ -1607,6 +1607,7 @@ test('stopping at the limit also stops autonomous mode and pauses the flow', asy
     COSTS,
   )
   mock.store(on)
+  await command($, 'prime', 'tokens 1k')
   await command($, 'flow', 'run sample')
   await command($, 'autonomous', 'go')
   await clock.settle()
@@ -1617,6 +1618,50 @@ test('stopping at the limit also stops autonomous mode and pauses the flow', asy
   await endTurn($, clock)
   expect(sent).toHaveLength(1)
   expect((await command($, 'prime', '')).text).toContain('tokens')
+  expect(questions).toHaveLength(1)
+})
+
+test('autonomous mode begins without the question', async ($, on) => {
+  const questions = person(on, [])
+  const { clock } = engine(on, () => ({}), COSTS)
+  mock.store(on)
+  await command($, 'prime', 'reset')
+  await command($, 'autonomous', 'go')
+  await clock.settle()
+  expect(await request($, 'n1', 0)).toBe('ok')
+  expect(await request($, 'n1', 1)).toBe('ok')
+  expect(questions).toEqual([])
+  expect((await command($, 'prime', 'tokens')).text).toContain('101k used, no limit')
+})
+
+test('with nobody to answer the work goes on, and a late answer still counts', async ($, on) => {
+  let choose = (_: string) => {}
+  const { clock, toasts } = engine(on, () => ({}), COSTS)
+  mock.store(on)
+  on('tool.call', { tool: 'AskUserQuestion' }, async (_, e) => {
+    const { question } = (e as unknown as { questions: { question: string }[] }).questions[0]!
+    const answer = await new Promise<string>(resolve => (choose = resolve))
+
+    return { result: { questions: [], answers: { [question]: answer } } } as never
+  })
+  await command($, 'prime', 'reset')
+  await say($, 'hi')
+  let isAnswered = false
+  const first = request($, 'l1', 0).then(text => {
+    isAnswered = true
+
+    return text
+  })
+  await clock.advance(59_000)
+  expect(isAnswered).toBe(false)
+  await clock.advance(1000)
+  expect(await first).toBe('ok')
+  expect(toasts.at(-1)).toContain('/prime tokens 300k')
+  expect((await command($, 'prime', 'tokens')).text).toContain('no limit')
+
+  choose('200k')
+  await clock.settle()
+  expect((await command($, 'prime', 'tokens')).text).toContain('1k of 200k')
 })
 
 test('the limit comes back with the session, and another session is asked', async ($, on) => {

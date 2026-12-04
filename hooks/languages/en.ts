@@ -287,7 +287,7 @@ export const en = {
     /** At most 12 characters. */
     header: 'Tokens',
     question:
-      'How many new tokens may this session use? It counts the conversation, the subagents and the flows. When it gets there, Prime stops and asks you. For another amount, type it: 300k, for example.',
+      'How many new tokens may this session use? It counts the conversation, the subagents and the flows. When it gets there, Prime stops and asks you. For another amount, type it: 300k, for example. With no answer in 1 minute, the work goes on with no limit.',
     amount: (n: number) => (n < 1_000_000 ? `${n / 1000}k` : `${n / 1_000_000} million`),
     noLimit: 'No limit',
     notUnderstood: (question: string) => `That is not an amount of tokens. Type it like 300k or 1.5M. ${question}`,

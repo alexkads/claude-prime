@@ -57,6 +57,8 @@ Why in `$.store`: it is a file of the mod in the folder of Claude Code, outside 
 
 The hook on `turn.step` runs before each request to the model, of the conversation and of every subagent. That is where `mayAskModel` asks for the limit, the first time after the person sends something, and asks again when it is reached. If they choose to stop, the hook answers in place of the model and no request is sent.
 
+The first question holds the work for at most `ANSWER_WAIT`, and is not asked in autonomous mode, since there may be nobody to answer. `$.ui.ask` cannot be cancelled: the question stays open, and `chooseLimit` still takes a late answer. The question of a limit that was reached has no such time: the person chose that limit, and going on would break it.
+
 The limit and what was used are in `budget`, in the state of the session, and in `$.store`, in the key `tokens:<session>`, saved at the end of each turn. They are apart from the objective and the gates because almost every session has a limit, and the mod only keeps the last 100 of each.
 
 ## The metrics
