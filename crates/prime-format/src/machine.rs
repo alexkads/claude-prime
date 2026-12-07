@@ -116,7 +116,7 @@ impl State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Work {
     Agent(Agent),
-    Command(CommandCall),
+    Python(PythonCall),
 }
 
 /// A spawned child agent.
@@ -131,10 +131,12 @@ pub struct Agent {
     pub rubric: Option<Rubric>,
 }
 
-/// A command line, run by bash in the folder of the project.
+/// A plain Python function in the machine dir.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CommandCall {
-    pub line: String,
+pub struct PythonCall {
+    /// The `.py` file, relative to the machine dir.
+    pub file: String,
+    pub function: String,
 }
 
 /// One input binding: `name = "state.port"` (`?` when optional).

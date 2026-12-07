@@ -4,21 +4,28 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::document::{Document, Table, repeated};
-use crate::limits::{FOREACH_MAX, MAX_COMMAND_CHARS, MAX_COMMAND_MS, MAX_ENTRIES, MAX_RETRIES};
+use crate::limits::{FOREACH_MAX, MAX_ENTRIES, MAX_PYTHON_MS, MAX_RETRIES};
 use crate::machine::{
-    Agent, CommandCall, Diagnostic, Foreach, Input, Output, Route, Rubric, RubricRule, State, Work,
+    Agent, Diagnostic, Foreach, Input, Output, PythonCall, Route, Rubric, RubricRule, State, Work,
 };
 use crate::say;
 use crate::suggest::{did_you_mean, listed};
 use crate::types::{self, Records, Type};
 
 use super::{
-    Roles, bounded, check_identifier, duration, filled_text, is_state_id, policy, read_model,
-    read_slot, read_text_file,
+    Roles, bounded, check_identifier, duration, filled_text, is_identifier, is_state_id, policy,
+    read_model, read_slot, read_text_file,
 };
 
 const LABEL_MAX_CHARS: usize = 64;
 const SEVERITIES: [&str; 4] = ["blocker", "major", "minor", "nit"];
+
+/// Python's lowercase keywords. An output name is a name a Python step can use as a variable.
+const PYTHON_KEYWORDS: [&str; 32] = [
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
+    "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+    "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+];
 
 pub(super) fn build_state(
     dir: &Path,
@@ -57,11 +64,11 @@ pub(super) fn build_state(
     }
     let work = build_work(dir, table, roles, problems);
     let budget_ms = duration(table, "budget", problems);
-    if matches!(work, Work::Command(_)) && budget_ms.is_some_and(|ms| ms > MAX_COMMAND_MS) {
+    if matches!(work, Work::Python(_)) && budget_ms.is_some_and(|ms| ms > MAX_PYTHON_MS) {
         let message = say!(
-            "a command step takes at most 9 minutes",
-            "uma etapa de comando leva no máximo 9 minutos",
-            "un paso de comando dura como máximo 9 minutos"
+            "a Python step takes at most 9 minutes",
+            "uma etapa Python leva no máximo 9 minutos",
+            "un paso de Python dura como máximo 9 minutos"
         );
         table.report("budget", message, problems);
     }
@@ -85,22 +92,13 @@ pub(super) fn build_state(
 /// A broken work becomes an empty one of the same kind.
 fn build_work(dir: &Path, table: &Table, roles: &Roles, problems: &mut Vec<Diagnostic>) -> Work {
     let (has_agent, has_run) = (table.get("agent").is_some(), table.get("run").is_some());
-    let is_command = match table.text("kind", problems).as_deref() {
-        Some("command") => true,
-        Some("python") => {
-            let message = say!(
-                "Python steps were removed; write the step as kind = \"command\" and run = \"<command line>\", which runs in bash and prints a JSON object",
-                "as etapas Python foram removidas; escreva a etapa como kind = \"command\" e run = \"<linha de comando>\", que roda no bash e imprime um objeto JSON",
-                "los pasos de Python se eliminaron; escribe el paso como kind = \"command\" y run = \"<línea de comando>\", que se ejecuta en bash e imprime un objeto JSON"
-            );
-            table.report("kind", message, problems);
-            has_run
-        }
+    let is_python = match table.text("kind", problems).as_deref() {
+        Some("python") => true,
         Some(other) => {
             let message = say!(
-                "{other:?} is not a kind of step; use \"command\", or leave it out for a subagent",
-                "{other:?} não é um tipo de etapa; use \"command\", ou deixe de fora para um subagente",
-                "{other:?} no es un tipo de paso; usa \"command\", o déjalo fuera para un subagente"
+                "{other:?} is not a kind of step; use \"python\", or leave it out for a subagent",
+                "{other:?} não é um tipo de etapa; use \"python\", ou deixe de fora para um subagente",
+                "{other:?} no es un tipo de paso; usa \"python\", o déjalo fuera para un subagente"
             );
             table.report("kind", message, problems);
             has_run
@@ -108,45 +106,45 @@ fn build_work(dir: &Path, table: &Table, roles: &Roles, problems: &mut Vec<Diagn
         // The other kind was probably meant, and the key is what is missing.
         None if has_run && !has_agent && table.get("kind").is_none() => {
             let message = say!(
-                "a step with run also needs kind = \"command\"",
-                "uma etapa com run também precisa de kind = \"command\"",
-                "un paso con run también necesita kind = \"command\""
+                "a step with run also needs kind = \"python\"",
+                "uma etapa com run também precisa de kind = \"python\"",
+                "un paso con run también necesita kind = \"python\""
             );
             table.report("run", message, problems);
             true
         }
         None => has_run && !has_agent,
     };
-    if is_command {
+    if is_python {
         if has_agent {
             let message = say!(
-                "a command step has run, not agent",
-                "uma etapa de comando tem run, não agent",
-                "un paso de comando tiene run, no agent"
+                "a Python step has run, not agent",
+                "uma etapa Python tem run, não agent",
+                "un paso de Python tiene run, no agent"
             );
             table.report("agent", message, problems);
         } else if !has_run {
             let message = say!(
-                "a command step needs run = \"<command line>\"",
-                "uma etapa de comando precisa de run = \"<linha de comando>\"",
-                "un paso de comando necesita run = \"<línea de comando>\""
+                "a Python step needs run = \"nodes/<file>.py:<function>\"",
+                "uma etapa Python precisa de run = \"nodes/<arquivo>.py:<função>\"",
+                "un paso de Python necesita run = \"nodes/<archivo>.py:<función>\""
             );
             table.report("", message, problems);
         }
-        return Work::Command(build_command(table, problems).unwrap_or_default());
+        return Work::Python(build_python(dir, table, problems).unwrap_or_default());
     }
     if !has_agent {
         let message = say!(
-            "a step needs agent = {{ prompt = \"prompts/<file>.md\" }}, or kind = \"command\" and run",
-            "uma etapa precisa de agent = {{ prompt = \"prompts/<arquivo>.md\" }}, ou de kind = \"command\" e run",
-            "un paso necesita agent = {{ prompt = \"prompts/<archivo>.md\" }}, o kind = \"command\" y run"
+            "a step needs agent = {{ prompt = \"prompts/<file>.md\" }}, or kind = \"python\" and run",
+            "uma etapa precisa de agent = {{ prompt = \"prompts/<arquivo>.md\" }}, ou de kind = \"python\" e run",
+            "un paso necesita agent = {{ prompt = \"prompts/<archivo>.md\" }}, o kind = \"python\" y run"
         );
         table.report("", message, problems);
     } else if has_run {
         let message = say!(
-            "run is for a command step, and this one has agent",
-            "run é para uma etapa de comando, e esta tem agent",
-            "run es para un paso de comando, y este tiene agent"
+            "run is for a Python step, and this one has agent",
+            "run é para uma etapa Python, e esta tem agent",
+            "run es para un paso de Python, y este tiene agent"
         );
         table.report("run", message, problems);
     }
@@ -206,6 +204,15 @@ fn build_outputs(
         if !check_identifier(&table, name, problems) {
             continue;
         }
+        if PYTHON_KEYWORDS.contains(&name) {
+            let message = say!(
+                "{name:?} is a word of Python; use another name",
+                "{name:?} é uma palavra do Python; use outro nome",
+                "{name:?} es una palabra de Python; usa otro nombre"
+            );
+            table.report(name, message, problems);
+            continue;
+        }
         let mut slot = read_slot(&table, name, problems);
         let error = if let Some(error) = types::unknown_record(&slot.ty, records) {
             Some(error)
@@ -221,11 +228,11 @@ fn build_outputs(
                 "um arquivo dentro de uma lista ou de um registro ({path}) não é copiado na entrega; faça de cada arquivo uma saída própria",
                 "un archivo dentro de una lista o de un registro ({path}) no se copia en la entrega; haz de cada archivo una salida propia"
             ))
-        } else if matches!(work, Work::Command(_)) && slot.ty == Type::File {
+        } else if matches!(work, Work::Python(_)) && slot.ty == Type::File {
             Some(say!(
-                "a command step cannot have a file output; only what a subagent delivers is copied",
-                "uma etapa de comando não pode ter uma saída file; só o que um subagente entrega é copiado",
-                "un paso de comando no puede tener una salida file; solo se copia lo que entrega un subagente"
+                "a Python step cannot have a file output; only what a subagent delivers is copied",
+                "uma etapa Python não pode ter uma saída file; só o que um subagente entrega é copiado",
+                "un paso de Python no puede tener una salida file; solo se copia lo que entrega un subagente"
             ))
         } else {
             None
@@ -464,29 +471,44 @@ pub(crate) fn repeats(names: &[String]) -> impl Iterator<Item = String> {
     repeated(names).into_iter().map(twice)
 }
 
-fn build_command(table: &Table, problems: &mut Vec<Diagnostic>) -> Option<CommandCall> {
-    let line = table.text("run", problems)?;
-    let message = if line.trim().is_empty() {
-        say!(
-            "write the command line the step runs",
-            "escreva a linha de comando que a etapa roda",
-            "escribe la línea de comando que ejecuta el paso"
-        )
-    } else if line.chars().count() > MAX_COMMAND_CHARS {
-        say!(
-            "at most {MAX_COMMAND_CHARS} characters; put a longer command in a script of the flow",
-            "no máximo {MAX_COMMAND_CHARS} caracteres; ponha um comando maior em um script do fluxo",
-            "como máximo {MAX_COMMAND_CHARS} caracteres; pon un comando más largo en un script del flujo"
-        )
-    } else if line.contains('\0') {
-        say!(
-            "a command line cannot have a NUL character",
-            "uma linha de comando não pode ter o caractere NUL",
-            "una línea de comando no puede tener el carácter NUL"
-        )
-    } else {
-        return Some(CommandCall { line });
+fn build_python(dir: &Path, table: &Table, problems: &mut Vec<Diagnostic>) -> Option<PythonCall> {
+    let target = table.text("run", problems)?;
+    let found = target.rsplit_once(':').filter(|(file, function)| {
+        let stem = Path::new(file).file_stem().and_then(|stem| stem.to_str());
+        Path::new(file).extension().is_some_and(|ext| ext == "py")
+            && stem.is_some_and(is_identifier)
+            && is_identifier(function)
+    });
+    let Some((file, function)) = found else {
+        let message = say!(
+            "{target:?} must be \"<file>.py:<function>\", both names with lowercase letters, digits and _",
+            "{target:?} precisa ser \"<arquivo>.py:<função>\", os dois nomes com letras minúsculas, dígitos e _",
+            "{target:?} debe ser \"<archivo>.py:<función>\", los dos nombres con letras minúsculas, dígitos y _"
+        );
+        table.report("run", message, problems);
+        return None;
     };
-    table.report("run", message, problems);
-    None
+    let source = read_text_file(dir, file, &table.path("run"), problems)?;
+    let functions: Vec<&str> = source
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("async ").unwrap_or(line);
+            Some(line.strip_prefix("def ")?.split_once('(')?.0.trim())
+        })
+        .collect();
+    if !functions.contains(&function) {
+        let names = || functions.iter().copied();
+        let (hint, known) = (did_you_mean(function, names()), listed(names()));
+        let message = say!(
+            "there is no function {function:?} in {file}{hint}; it has: {known}",
+            "não existe a função {function:?} em {file}{hint}; ele tem: {known}",
+            "no existe la función {function:?} en {file}{hint}; tiene: {known}"
+        );
+        table.report("run", message, problems);
+        return None;
+    }
+    Some(PythonCall {
+        file: file.to_string(),
+        function: function.to_string(),
+    })
 }

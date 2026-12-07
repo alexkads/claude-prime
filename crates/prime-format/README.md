@@ -4,7 +4,7 @@ The format of a flow: it reads the folder, checks every rule before anything run
 
 | File | What it does |
 | --- | --- |
-| [`load.rs`](src/load.rs) and [`load/step.rs`](src/load/step.rs) | Read `machine.toml`, the prompts, the rubrics and the command steps |
+| [`load.rs`](src/load.rs) and [`load/step.rs`](src/load/step.rs) | Read `machine.toml`, the prompts, the rubrics and the Python files |
 | [`document.rs`](src/document.rs) | A TOML file that knows the line of each key |
 | [`graph.rs`](src/graph.rs) | Checks how the steps connect |
 | [`paths.rs`](src/paths.rs) | Follows the paths of the flow and refuses one that could not end well |

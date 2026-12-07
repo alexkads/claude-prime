@@ -192,7 +192,7 @@ export const en = {
     title: (flow: string) => `This project wants to run the flow ${flow}`,
     isNew: 'It came with the project, and you have not approved it yet. Nothing ran.',
     isChanged: 'It changed since you approved it. Nothing ran.',
-    command: 'Its command steps run on your computer without asking for permission.',
+    python: 'Its Python runs on your computer without asking for permission.',
     steps: 'Steps',
     files: 'Files',
     hidden: (files: string, flow: string) =>

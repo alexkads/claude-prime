@@ -7,6 +7,5 @@ pub const FOREACH_MAX: i64 = 256;
 pub const MAX_TRANSITIONS: i64 = 10_000;
 pub const MAX_CHILDREN: i64 = 1_000_000;
 pub const MAX_ENTRIES: i64 = 1_000_000;
-/// A command step is a single call, and the Claude Code engine cuts it at ten minutes.
-pub const MAX_COMMAND_MS: u64 = 9 * 60 * 1000;
-pub const MAX_COMMAND_CHARS: usize = 2000;
+/// A Python step is a single call, and the Claude Code engine cuts it at ten minutes.
+pub const MAX_PYTHON_MS: u64 = 9 * 60 * 1000;
