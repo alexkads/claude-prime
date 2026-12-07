@@ -47,6 +47,14 @@ Suppose a project whose tests are broken. Inside Claude Code, type one line at a
 
 The work stops when the objective closes, when a limit runs out or when you say so, with `/autonomous stop` or the Stop button. `/prime` shows the progress.
 
+To have Claude take the pending items of the project and work on them alone, one command is enough:
+
+```text
+/autonomous --pending
+```
+
+See [Pending items](#pending-items).
+
 For a quick task, without an objective:
 
 ```text
@@ -61,6 +69,7 @@ For a quick task, without an objective:
 | `/objective <text>` | Sets the objective. Also `/objective pause`, `/objective resume` and `/objective clear`. |
 | `/gate [--minutes N] <command>` | Adds a command that says whether the work is done. Also `/gate run`, `/gate remove <number>` and `/gate clear`. |
 | `/autonomous [options] [task]` | Works without asking. Also `/autonomous stop`. |
+| `/autonomous --pending [where]` | Finds the pending items of the project and works through them alone, one at a time. |
 | `/flow` | Lists the flows and shows the one that is running. |
 | `/flow run <name> [parameter=value]` | Starts a flow. |
 | `/flow check <name>` | Shows the steps and points out errors, without running anything. |
@@ -173,6 +182,21 @@ If something is still running in the background when a turn ends, autonomous mod
 The limits are checked between turns. A turn that has begun runs to its end, so usage can go a little over the limit.
 
 Claude Code permissions still apply. If Claude needs your authorization for something, the request appears as usual.
+
+### Pending items
+
+`/autonomous --pending` does in one command what would take three: it sets the objective "resolve the pending items of this project", turns on autonomous mode and tells Claude how to work.
+
+1. Claude looks for the pending items. If you say where, it looks there first: `/autonomous --pending TODO.md`, `/autonomous --pending the issues with the label bug`. Otherwise it uses what exists, in this order: a file of pending items at the root (`TODO.md`, `PENDING.md`, `PENDENCIAS.md`, `BACKLOG.md`), the open GitHub issues assigned to you, `TODO` and `FIXME` comments in the code, and failing tests or lint.
+2. It writes the numbered list before changing anything, the smallest and most certain first. What needs a decision of yours, an outside account or an action that cannot be undone goes in the list as blocked, with the reason.
+3. It does one item at a time, and proves each with a test or a command before going to the next.
+4. The objective only closes with one requirement per item: done with proof, or blocked with evidence.
+
+Claude does not push, open pull requests, close issues or post comments here: it says what is ready for you to do. The gates you created still run at the end of each turn.
+
+Its limits are larger, since it is a list and not one task: 10 rounds, 60 turns, 120 minutes and 400,000 tokens. The options change them as usual: `/autonomous --pending --minutes 60`. The limit of tokens of the session still applies.
+
+If there is already an open or paused objective, the command refuses, so as not to replace it: use `/objective clear` first, or `/autonomous` to work on the current one.
 
 ### Persistent Python
 

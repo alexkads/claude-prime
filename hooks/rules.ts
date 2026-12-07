@@ -2,6 +2,8 @@ import type { Messages } from './languages'
 import type { Activity, Approval, Autonomous, Budget, Card, CardBody, Flow, Gate, Limits, MetricsGroup, MetricsReport, Notice, Objective, StopWhy, View } from '../types'
 
 export const LIMITS: Limits = { rounds: 3, turns: 12, minutes: 30, tokens: 80_000 }
+/** The limits of `/autonomous --pending`, which works through a list of items instead of one task. */
+export const PENDING_LIMITS: Limits = { rounds: 10, turns: 60, minutes: 120, tokens: 400_000 }
 /** What the question at the start of a session offers, next to no limit and to an amount that is typed. */
 export const TOKEN_CHOICES = [200_000, 500_000, 1_000_000] as const
 const MIN_TOKENS = 1000
@@ -26,18 +28,30 @@ export const INSTRUCTIONS = `# Prime mode (a mod the user installed)
 - A flow (/flow) runs subagents in steps, in the background. Only the user starts, stops and resumes it. The result arrives by itself: do not poll. \`mcp__prime__deliver\` is only for the subagents of the flow.
 - Write for the user, the evidence of the objective included, in the language they use. When they ask to change the language of Prime itself, call \`mcp__prime__language\`.`
 
-export type Request = { task: string; limits: Limits } | { error: string }
+export type Request = { task: string; limits: Limits; pending: boolean } | { error: string }
 
-/** Reads `/autonomous [--rounds N] [--turns N] [--minutes N] [--tokens N] [task]`. */
+/**
+ * Reads `/autonomous [--pending] [--rounds N] [--turns N] [--minutes N] [--tokens N] [task]`. With `--pending`, the
+ * task says where the pending items are, and the limits not given are those of `PENDING_LIMITS`.
+ */
 export function parseRequest(m: Messages, text: string): Request {
-  const limits = { ...LIMITS }
+  const given: Partial<Limits> = {}
+  let pending = false
   let rest = text.trim()
 
   for (;;) {
+    const flag = /^--pending(?:\s+|$)/.exec(rest)
+
+    if (flag) {
+      pending = true
+      rest = rest.slice(flag[0].length)
+      continue
+    }
+
     const option = /^--(\S+)\s*(\S*)\s*/.exec(rest)
 
     if (!option) {
-      return { task: rest, limits }
+      return { task: rest, limits: { ...(pending ? PENDING_LIMITS : LIMITS), ...given }, pending }
     }
 
     const [chunk, name = '', value = ''] = option
@@ -50,7 +64,7 @@ export function parseRequest(m: Messages, text: string): Request {
       return { error: m.autonomous.badNumber(name) }
     }
 
-    limits[name] = Number(value)
+    given[name] = Number(value)
     rest = rest.slice(chunk.length)
   }
 }
@@ -227,10 +241,16 @@ export function exhaustedLimit(m: Messages, a: Autonomous, now: number): { why: 
   return null
 }
 
-export function initialText(m: Messages, task: string, objective: Objective | null, gates: readonly Gate[]): string {
+export function initialText(
+  m: Messages,
+  task: string,
+  objective: Objective | null,
+  gates: readonly Gate[],
+  pending = false,
+): string {
   return [
     m.prompt.started,
-    task && m.prompt.task(task),
+    pending ? m.prompt.pending(task) : task && m.prompt.task(task),
     objectiveText(m, objective),
     gates.length > 0 && m.prompt.gates(gates.map(g => `- ${g.command}`).join('\n')),
     m.prompt.noHuman,
