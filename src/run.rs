@@ -1,5 +1,5 @@
 //! The state machine: one event goes in, the next actions come out. Only `deliver` copies files and
-//! only cancelling a Python step touches processes.
+//! only cancelling a command step touches processes.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -8,7 +8,7 @@ use std::process::Command;
 
 use prime_format::language::in_english;
 use prime_format::types::Type;
-use prime_format::{Contract, FailurePolicy, MAX_PYTHON_MS, Machine, State, Work, say};
+use prime_format::{Contract, FailurePolicy, MAX_COMMAND_MS, Machine, State, Work, say};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -18,7 +18,7 @@ const DEFAULT_PARALLEL: u64 = 8;
 /// The original uses 10,000. Here every agent spends the user's own usage limit.
 const DEFAULT_AGENTS: u64 = 50;
 const TRANSITIONS_PER_STATE: u64 = 10;
-const DEFAULT_PYTHON_MS: u64 = 60_000;
+const DEFAULT_COMMAND_MS: u64 = 60_000;
 const MAX_VALUE_IN_NOTICE: usize = 4000;
 
 type Values = Map<String, Value>;
@@ -107,7 +107,7 @@ pub enum Event {
         agent: String,
         error: String,
     },
-    /// A Python step finished, or the action did not even start.
+    /// A command step finished, or the action did not even start.
     Outcome {
         key: String,
         #[serde(default)]
@@ -277,7 +277,7 @@ impl<'a> Engine<'a> {
                     if !error.is_empty() {
                         self.fail(l, error, !timed_out);
                     } else {
-                        self.python_outcome(l, values);
+                        self.command_outcome(l, values);
                     }
                 }
             }
@@ -344,7 +344,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn python_outcome(&mut self, l: Place, values: Option<Value>) {
+    fn command_outcome(&mut self, l: Place, values: Option<Value>) {
         let Some(state) = self.state_of(l.entry) else {
             return;
         };
@@ -352,9 +352,9 @@ impl<'a> Engine<'a> {
             self.fail(
                 l,
                 say!(
-                    "the function did not return a dict",
-                    "a função não devolveu um dict",
-                    "la función no devolvió un dict"
+                    "the command did not print a JSON object",
+                    "o comando não imprimiu um objeto JSON",
+                    "el comando no imprimió un objeto JSON"
                 ),
                 true,
             );
@@ -369,9 +369,9 @@ impl<'a> Engine<'a> {
                 self.fail(
                     l,
                     say!(
-                        "the function did not return: {missing}",
-                        "a função não devolveu: {missing}",
-                        "la función no devolvió: {missing}"
+                        "the command did not print: {missing}",
+                        "o comando não imprimiu: {missing}",
+                        "el comando no imprimió: {missing}"
                     ),
                     true,
                 );
@@ -388,7 +388,7 @@ impl<'a> Engine<'a> {
             let Some(limit) = self.limit(l) else {
                 continue;
             };
-            // A Python step watches its own time.
+            // A command step watches its own time.
             if self.item(l).agent.is_some() && self.now >= self.item(l).started_at + limit {
                 self.cancel(l);
                 self.fail(
@@ -473,7 +473,7 @@ impl<'a> Engine<'a> {
                 .push(json!({ "type": "cancel", "agent": agent }));
             return;
         }
-        // The Python step writes its own pid, which is also its process group.
+        // `prime step` writes the pid of the command, which is also its process group.
         let pid = self.run_dir.join(format!("{}.pid", self.key(l)));
         if let Ok(pid) = fs::read_to_string(pid)
             && let Ok(pid @ 2..) = pid.trim().parse::<i32>()
@@ -847,15 +847,15 @@ impl<'a> Engine<'a> {
                     "model": agent.model,
                     "prompt": in_english(|| text::prompt(self.machine, state, agent, inputs)),
                 }),
-                Work::Python(call) => json!({
-                    "type": "python",
+                Work::Command(call) => json!({
+                    "type": "command",
                     "key": key,
-                    "file": self.machine.dir.join(&call.file),
-                    "function": call.function,
+                    "command": call.line,
+                    "dir": self.machine.dir,
                     "inputs": inputs,
                     "cwd": self.run.cwd,
                     "pid": self.run_dir.join(format!("{key}.pid")),
-                    "timeout": state.budget_ms.or(self.machine.run.budget_ms).unwrap_or(DEFAULT_PYTHON_MS).min(MAX_PYTHON_MS) as f64 / 1000.0,
+                    "timeout": state.budget_ms.or(self.machine.run.budget_ms).unwrap_or(DEFAULT_COMMAND_MS).min(MAX_COMMAND_MS) as f64 / 1000.0,
                 }),
             };
             self.actions.push(action);

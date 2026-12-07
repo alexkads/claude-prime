@@ -20,8 +20,8 @@ how_it_fails = "text"
 
 [states.list]
 entry = true
-kind = "python"
-run = "nodes/list.py:split"
+kind = "command"
+run = '"$PRIME" split-changes'
 outputs = { parts = "list[text]" }
 failure_policy = "fail_fast"
 next = "review"

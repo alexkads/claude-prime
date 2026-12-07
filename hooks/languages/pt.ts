@@ -181,7 +181,7 @@ export const pt: Messages = {
     title: flow => `Este projeto quer rodar o fluxo ${flow}`,
     isNew: 'Ele veio com o projeto, e você ainda não o aprovou. Nada rodou.',
     isChanged: 'Ele mudou desde que você o aprovou. Nada rodou.',
-    python: 'O Python dele roda no seu computador sem pedir permissão.',
+    command: 'As etapas de comando dele rodam no seu computador sem pedir permissão.',
     steps: 'Etapas',
     files: 'Arquivos',
     hidden: (files, flow) =>

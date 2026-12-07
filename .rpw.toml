@@ -28,7 +28,7 @@ steps = [
 
 [[stages]]
 name = "Python"
-steps = ["python3 tests/test_scripts.py"]
+steps = ["python3 tests/test_repl.py"]
 
 [[stages]]
 name = "Mod"
@@ -40,4 +40,4 @@ steps = [
 [[stages]]
 name = "Real session"
 when = { parameter = "REAL_SESSION" }
-steps = ["python3 tests/real_session.py"]
+steps = ["cargo run --quiet --locked --example real_session"]

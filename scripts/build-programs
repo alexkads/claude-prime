@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Builds the program `prime` for the four systems, for a release:
+#
+#   scripts/build-programs <tag> <folder>
+#
+# It needs a Mac with rustup. The programs go to the folder, and their sums to programs.json, which
+# scripts/prime uses to check what it downloads. The Linux ones are static and run on any distribution.
+set -euo pipefail
+
+if [ $# -ne 2 ]; then
+  sed -n '2,7s/^# \{0,1\}//p' "$0" >&2
+  exit 2
+fi
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+release=$1
+mkdir -p "$2"
+folder=$(cd "$2" && pwd -P)
+names=(prime-macos-arm64 prime-macos-x86_64 prime-linux-x86_64 prime-linux-arm64)
+targets=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
+
+rustup target add "${targets[@]}"
+build=${CARGO_TARGET_DIR:-$(mktemp -d)}
+sums=()
+
+for i in "${!names[@]}"; do
+  name=${names[$i]}
+  target=${targets[$i]}
+  # The messages of a panic carry the paths of the code: not those of whoever publishes.
+  flags=("--remap-path-prefix=$ROOT=prime" "--remap-path-prefix=$HOME=~")
+  if [[ $target == *linux* ]]; then
+    flags+=(-Clinker=rust-lld -Clink-self-contained=yes)
+  fi
+  encoded=$(IFS=$'\x1f' && echo "${flags[*]}")
+  (cd "$ROOT" && CARGO_TARGET_DIR=$build CARGO_ENCODED_RUSTFLAGS=$encoded cargo build --release --locked --target "$target")
+  cp "$build/$target/release/prime" "$folder/$name"
+  sums+=("$(shasum -a 256 "$folder/$name" | cut -c1-64)")
+done
+
+# One value per line: scripts/prime reads it without a JSON parser.
+{
+  echo '{'
+  echo "  \"release\": \"$release\","
+  echo "  \"code\": \"$("$ROOT/scripts/prime" --code)\","
+  echo '  "sha256": {'
+  for i in "${!names[@]}"; do
+    comma=$([ "$i" -lt $((${#names[@]} - 1)) ] && echo , || true)
+    echo "    \"${names[$i]}\": \"${sums[$i]}\"$comma"
+  done
+  echo '  }'
+  echo '}'
+} >"$ROOT/programs.json"
+
+echo "Sums in programs.json. Publish the programs: gh release create $release $folder/prime-*"
