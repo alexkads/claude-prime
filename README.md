@@ -21,10 +21,7 @@ You need:
 
 - Claude Code with support for mods (tested on versions 2.1.330 to 2.1.334);
 - macOS or Linux; **it does not work on Windows**;
-- `bash` and `curl`, which macOS and the Linux distributions already have;
-- for the [persistent Python](#persistent-python) only, Python 3.9 or newer, as the `python3` command. Without it, everything else works.
-
-The gates, the flows and the metrics run in a small program, which the mod downloads the first time it needs one of them (see [The program of the mod](#the-program-of-the-mod)).
+- Python 3.9 or newer, as the `python3` command.
 
 In the terminal:
 
@@ -179,13 +176,11 @@ Claude Code permissions still apply. If Claude needs your authorization for some
 
 ### Persistent Python
 
-Claude gets a Python where variables and functions stay between calls. It uses it to cross many files or read a large log, keeping the data in a variable and putting only the conclusion in the conversation, which saves tokens. You do not have to do anything. Claude gives each cell a short title, and that is how Prime tells you what it is doing. The code goes through the normal Claude Code permission.
-
-It is the only part of the mod in Python, and it only appears when the computer has `python3`, version 3.9 or newer. On a Mac without the developer tools, it does not appear: the `python3` that comes with macOS only offers to install them.
+Claude gets a Python where variables and functions stay between calls. It uses it to cross many files or read a large log. You do not have to do anything. Claude gives each cell a short title, and that is how Prime tells you what it is doing. The code goes through the normal Claude Code permission.
 
 ### Flows
 
-A flow splits a job into steps. Each step is a subagent or a command, and a delivery of the wrong type is refused on the spot.
+A flow splits a job into steps. Each step is a subagent or a Python function, and a delivery of the wrong type is refused on the spot.
 
 The mod comes with one, which reviews the Git changes in parts, verifies each finding and delivers a report, without changing files:
 
@@ -194,15 +189,11 @@ The mod comes with one, which reviews the Git changes in parts, verifies each fi
 /flow run review-changes base=main
 ```
 
-It uses up to 7 subagents, plus one for each step that has to be retried.
+It uses up to 7 subagents, plus one for each step that has to be retried. The first use of `/flow` downloads a small program, of about 2 MB. If it cannot, it builds the program with [Rust](https://rustup.rs), which takes about a minute.
 
 If the session closes halfway, the flow waits, paused. Open the same session again (`claude --resume`) and use `/flow resume`: the steps that had finished do not run again.
 
 To create your own, see [How to create a flow](docs/FLOWS.md).
-
-### The program of the mod
-
-The gates, the flows and the metrics run in `prime`, a small program in Rust that comes from the releases of this repository. The first time the mod needs one of them, it downloads the program, of about 2 MB, and keeps it in the data folder of the mod. It only runs the program if it matches the SHA-256 that came with the mod. If it cannot download it, it builds the program with [Rust](https://rustup.rs), which takes about a minute. After an update of the mod, it downloads the program of the new version.
 
 ### Refine
 
@@ -221,11 +212,11 @@ To know whether a version of the mod works better than the one before, turn on t
 
 ## Safety and cost
 
-- **Gates and the command steps of a flow run without asking for permission.** That is why only you can start them.
+- **Gates and the Python steps of a flow run without asking for permission.** That is why only you can start them.
 - **The objective and the gates are kept on your computer**, in the Claude Code folder (`~/.claude/plugins/store`), in a file that only your user can read. They are never read from the project, so a repository cannot bring a gate with it. Whoever can write in that folder can also change the code of your mods: do not give Claude permission to write there.
-- **A flow that comes from the project only runs after you approve it.** `/flow run` shows its steps, its files and what changed since your last approval, with a button that approves exactly those files and runs the flow. When a file cannot be shown whole, there is no button: read the folder in `.claude/flows` and use `/flow approve <name>`. If any file of the flow changes, it needs your approval again. The approval covers the folder of the flow, not other files of the project or programs that its commands call.
+- **A flow that comes from the project only runs after you approve it.** `/flow run` shows its steps, its files and what changed since your last approval, with a button that approves exactly those files and runs the flow. When a file cannot be shown whole, there is no button: read the folder in `.claude/flows` and use `/flow approve <name>`. If any file of the flow changes, it needs your approval again. The approval covers the folder of the flow, not other files of the project that its Python imports.
 - **Autonomous mode and flows spend tokens from your account**, like any conversation. Start with the default limits, and with a limit of tokens for the session.
-- **The mod never sends usage data.** It also keeps none, unless you turn on the [metrics](#metrics), which stay on your computer. It only uses the internet to install, to update and, the first time it needs [its program](#the-program-of-the-mod), to download it from the releases of this repository. The mod only runs it if it matches the SHA-256 that came with the mod.
+- **The mod never sends usage data.** It also keeps none, unless you turn on the [metrics](#metrics), which stay on your computer. It only uses the internet to install, to update and, on the first flow, to download its program from the releases of this repository. The mod only runs it if it matches the SHA-256 that came with the mod.
 
 ## Common problems
 
@@ -233,15 +224,15 @@ To know whether a version of the mod works better than the one before, turn on t
 | --- | --- |
 | `/prime` exists, but there is no ◆ Prime line | You closed it. `/prime line` brings it back. |
 | There is no ◆ Prime line and `/prime` does not exist | Open a new session. Check with `claude plugin list` that the mod is enabled. |
-| "Flows, gates and metrics need a small program…" | Check the internet and try again, or install [Rust](https://rustup.rs) so that the mod builds it. |
+| "Flows need a small program…" | Check the internet and try again, or install [Rust](https://rustup.rs) so that the mod builds it. |
 | "…you have not approved its current files" | The flow comes from the project. Read what the card shows and use its button, or read the folder and use `/flow approve <name>`. |
+| "prime works on macOS and Linux, not on Windows." | The scripts of the mod do not run on Windows. |
 | "Say the task… or set an /objective first" | `/autonomous` needs a task on the same line or an active objective. |
-| Python has old variables | Use `/prime reset`. |
-| Claude has no Python of Prime | The computer has no `python3` 3.9 or newer. Install it and open a new session. |
 | A flow shows as "paused" | A step failed, a limit ran out or the session closed. Fix the cause and use `/flow resume`, or give up with `/flow stop`. |
 | `/flow resume` finds no flow after you closed the session | It only continues in the same session: open it with `claude --resume`. In another one, start it again. |
 | Autonomous mode is off after you opened the session again | That is on purpose. The objective and the gates are there: use `/autonomous`. |
 | "The objective and the gates were not saved…" | They work until you close the session, and may be missing when you open it again. The message has the reason: a full disk, for example. |
+| Python has old variables | Use `/prime reset`. |
 
 Found another problem? [Open an issue](https://github.com/alexkads/claude-prime/issues).
 

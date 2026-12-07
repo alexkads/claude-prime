@@ -5,12 +5,12 @@ import type { On, TurnUsage } from 'claude-code'
 import { detect, LANGUAGES, languageOf } from '../hooks/languages'
 import { cellLine, cellTitle, keepCards, metricsText, openedBudget, openedSession, parseGate, parseRequest, parseTokens, turnText } from '../hooks/rules'
 
-type Call = { script: string; request: Record<string, unknown>; argv?: readonly string[] }
+type Call = { script: string; request: Record<string, unknown> }
 
 const USER = { kind: 'sdk' } as const
 const SCREEN = { isFullscreen: false, columns: 100 }
 
-/** The engine beneath the mod: `respond` plays the program `prime` and the Python of the REPL. */
+/** The engine beneath the mod: `respond` plays the Python scripts. */
 test('a flow waits for /flow resume when the session ends or opens again', async ($, on) => {
   const events: Record<string, unknown>[] = []
   let status = 'running'
@@ -87,14 +87,7 @@ function engine(on: On, respond: (c: Call) => unknown, stepUsage: TurnUsage | nu
 
     return { value: { command: e.name } }
   })
-  /** Whether the computer has a Python for the REPL, and the tools the mod registered. */
-  const python = { isThere: true }
-  const tools: string[] = []
-  on('tool.register', (_, e) => {
-    tools.push(e.name)
-
-    return { value: { tool: `mcp__prime__${e.name}` } }
-  })
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__prime__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', (_, e) => {
@@ -135,7 +128,8 @@ function engine(on: On, respond: (c: Call) => unknown, stepUsage: TurnUsage | nu
     return { text: e.text }
   })
   on('process.spawn', async function* (_, e) {
-    const call = { script: scriptOf(e.argv), request: JSON.parse(String(e.input ?? '{}')) as Record<string, unknown>, argv: e.argv }
+    const script = e.argv.slice(1).join(' ').replace(/^.*\/scripts\//, '')
+    const call = { script, request: JSON.parse(String(e.input ?? '{}')) as Record<string, unknown> }
     calls.push(call)
     yield { stream: 'stdout' as const, text: JSON.stringify(await respond(call)) }
 
@@ -146,11 +140,10 @@ function engine(on: On, respond: (c: Call) => unknown, stepUsage: TurnUsage | nu
       return { value: { exitCode: 0, stdout: '("pt-BR")', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
 
-    if (e.argv[1] === '--has-python') {
-      return { value: { exitCode: python.isThere ? 0 : 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    const call = {
+      script: e.argv.slice(1).join(' ').replace(/^.*\/scripts\//, ''),
+      request: JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown>,
     }
-
-    const call = { script: scriptOf(e.argv), request: JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown> }
     calls.push(call)
 
     return {
@@ -164,20 +157,7 @@ function engine(on: On, respond: (c: Call) => unknown, stepUsage: TurnUsage | nu
     }
   })
 
-  return { sent, calls, clock, placed, prompt, toasts, conversation, commands, session, python, tools }
-}
-
-/**
- * What was run: `gate`, `flow` and the other commands of the program, or `repl.py run` and the others of the REPL.
- */
-function scriptOf(argv: readonly string[]): string {
-  if (argv[0] === 'python3') {
-    return argv.slice(1).join(' ').replace(/^.*\/scripts\//, '')
-  }
-
-  expect(argv[0]).toMatch(/\/scripts\/prime$/)
-
-  return argv.slice(1).filter(a => a !== '--if-ready').join(' ')
+  return { sent, calls, clock, placed, prompt, toasts, conversation, commands, session }
 }
 
 const command = ($: Engine, command: string, args: string) =>
@@ -261,35 +241,6 @@ test('the python tool returns the output and the error', async ($, on) => {
   })
   const wrong = await $.tool.call({ tool: 'mcp__prime__python', code: '1/0' })
   expect(JSON.stringify(wrong)).toContain('ZeroDivisionError')
-})
-
-test('the gates run in the program prime, in the language of the person', async ($, on) => {
-  const { calls } = engine(on, () => passes)
-  await command($, 'gate', 'cargo test')
-  await command($, 'gate', 'run')
-  expect(calls).toHaveLength(1)
-  expect(calls[0]?.argv).toEqual([expect.stringMatching(/\/scripts\/prime$/), 'gate'])
-  expect(calls[0]?.request).toEqual(expect.objectContaining({ command: 'cargo test', cwd: '/project', language: 'en' }))
-})
-
-test('the Python tool and its instructions are only there when the computer has a Python', async ($, on) => {
-  const { python, tools } = engine(on, () => passes)
-  on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
-  const input = { model: 'claude-haiku-5-5', promptModel: 'claude-haiku-5-5', surfaces: [], tools: [], outputStyle: null, traits: [] }
-  const text = async () => (await $.prompt.compose(input)).sections.map(x => x.text).join('\n')
-  on('prompt.compose', () => ({ sections: [] }) as never)
-
-  await $.session.start({ source: 'startup', cwd: '/project' } as never)
-  expect(tools).toContain('python')
-  expect(await text()).toContain('mcp__prime__python')
-
-  python.isThere = false
-  tools.length = 0
-  await $.session.start({ source: 'startup', cwd: '/project' } as never)
-  expect(tools).not.toContain('python')
-  expect(tools).toContain('objective')
-  expect(await text()).not.toContain('mcp__prime__python')
-  expect(await text()).toContain('mcp__prime__objective')
 })
 
 test('a failing gate continues the work, and a passing one ends it', async ($, on) => {
@@ -620,9 +571,9 @@ test('autonomous mode waits for a bash() instead of spending a round', async ($,
       return { notices: [notice], pending: 0 }
     }
 
-    return c.script === 'gate' ? passes : { output: '', error: null, pending: 1 }
+    return c.script === 'gate.py' ? passes : { output: '', error: null, pending: 1 }
   })
-  const ranGate = () => calls.some(c => c.script === 'gate')
+  const ranGate = () => calls.some(c => c.script === 'gate.py')
   await command($, 'gate', 'true')
   await command($, 'autonomous', 'go')
   await clock.settle()
@@ -752,7 +703,7 @@ test('the panel draws the limits and the failed output, and runs the gates', asy
   passing = true
   const ui = await pane($, 'dock')
   await ui.press({ key: 'run-gates' })
-  expect(calls.filter(c => c.script === 'gate')).toHaveLength(2)
+  expect(calls.filter(c => c.script === 'gate.py')).toHaveLength(2)
   expect(toasts.at(-1)).toBe('Every gate passed.')
   expect(await has(ui, /failure/)).toBe(false)
   await ui.unmount()
@@ -861,7 +812,7 @@ test('a wait leaves a line with the command', async ($, on) => {
       return new Promise(() => {})
     }
 
-    return c.script === 'gate' ? passes : { output: '', error: null, pending: 1, commands: ['make all'] }
+    return c.script === 'gate.py' ? passes : { output: '', error: null, pending: 1, commands: ['make all'] }
   })
   await command($, 'gate', 'true')
   await command($, 'autonomous', 'go')
@@ -913,14 +864,14 @@ test('only the Python cells get the line', async ($, on) => {
 })
 
 const REFUSAL = {
-  text: 'The flow sample comes from this project, and you have not approved its current files. Nothing ran.\nFolder: /project/.claude/flows/sample\nlist: command\nRead the folder. If you trust it: /flow approve sample',
+  text: 'The flow sample comes from this project, and you have not approved its current files. Nothing ran.\nFolder: /project/.claude/flows/sample\nlist: Python\nRead the folder. If you trust it: /flow approve sample',
   flow: 'sample',
   folder: '/project/.claude/flows/sample',
   shown: '/data/1/flow',
-  steps: [{ id: 'list', work: 'runs ./list.sh', command: true, next: 'review' }],
+  steps: [{ id: 'list', work: 'runs list.py', python: true, next: 'review' }],
   files: [
     { name: 'flow.toml', change: 'same', diff: '' },
-    { name: 'list.sh', change: 'changed', diff: '@@ -1 +1 @@\n-echo 1\n+echo 2' },
+    { name: 'list.py', change: 'changed', diff: '@@ -1 +1 @@\n-print(1)\n+print(2)' },
   ],
   hidden: [] as string[],
 }
@@ -1324,7 +1275,7 @@ async function processes($: Engine, on: On, respond: (c: Call) => unknown) {
 }
 
 test('the objective and the gates come back in the same session, with autonomous mode off', async ($, on) => {
-  const { calls, sent, clock, toasts, reopen } = await processes($, on, c => (c.script === 'gate' ? passes : {}))
+  const { calls, sent, clock, toasts, reopen } = await processes($, on, c => (c.script === 'gate.py' ? passes : {}))
   await command($, 'objective', 'finish the report')
   await command($, 'gate', '--minutes 15 pnpm test')
   await command($, 'gate', 'run')
@@ -1332,7 +1283,7 @@ test('the objective and the gates come back in the same session, with autonomous
   await command($, 'autonomous', '')
   await clock.settle()
   expect(sent).toHaveLength(1)
-  const gateRuns = () => calls.filter(c => c.script === 'gate')
+  const gateRuns = () => calls.filter(c => c.script === 'gate.py')
   expect(gateRuns()).toHaveLength(1)
 
   const summary = [
@@ -1395,7 +1346,7 @@ test('a gate that was running when the process ended is neither running nor pass
   let finish: ((_: unknown) => void) | undefined
   let isStuck = false
   const { clock, reopen } = await processes($, on, c =>
-    c.script === 'gate' && isStuck ? new Promise(resolve => (finish = resolve)) : passes,
+    c.script === 'gate.py' && isStuck ? new Promise(resolve => (finish = resolve)) : passes,
   )
   await command($, 'gate', 'pnpm test')
   await command($, 'gate', 'run')
@@ -1731,7 +1682,7 @@ test('the limit comes back with the session, and another session is asked', asyn
   expect(questions).toHaveLength(2)
 })
 
-const kept = (calls: Call[]) => calls.filter(c => c.script === 'metrics' && c.request.op === 'record').map(c => c.request)
+const kept = (calls: Call[]) => calls.filter(c => c.script === 'metrics.py' && c.request.op === 'record').map(c => c.request)
 
 test('the metrics are off until the person turns them on, and off again in every session', async ($, on) => {
   const { calls, clock } = engine(on, () => passes)
@@ -1739,7 +1690,7 @@ test('the metrics are off until the person turns them on, and off again in every
   await command($, 'gate', 'true')
   await command($, 'gate', 'run')
   await clock.settle()
-  expect(calls.some(c => c.script === 'metrics')).toBe(false)
+  expect(calls.some(c => c.script === 'metrics.py')).toBe(false)
 
   const fromPlugin = { command: 'prime', origin: { kind: 'plugin' }, presentation: SCREEN }
   expect((await $.command.run({ ...fromPlugin, args: 'metrics on' } as never)).text).toBe(LANGUAGES.en.userOnly)
@@ -1766,7 +1717,7 @@ test('the metrics have what happened, and no text of the person', async ($, on) 
       return { output: 'secret-output', error: null, file: '/secret/file' }
     }
 
-    return c.script === 'gate' ? (passing ? passes : { ...fails('m1'), output: 'secret-failure' }) : {}
+    return c.script === 'gate.py' ? (passing ? passes : { ...fails('m1'), output: 'secret-failure' }) : {}
   })
   mock.store(on)
   await command($, 'prime', 'metrics on')
@@ -1802,7 +1753,7 @@ test('the metrics have what happened, and no text of the person', async ($, on) 
 test('the metrics keep each end of a flow once, and the choices about the limit of tokens', async ($, on) => {
   person(on, ['200k'])
   const { calls, clock } = engine(on, c => {
-    if (c.script !== 'flow') {
+    if (c.script !== 'flow.py') {
       return {}
     }
 
@@ -1829,7 +1780,7 @@ test('the metrics keep each end of a flow once, and the choices about the limit 
 
 test('a failure to keep a metric never stops the work', async ($, on) => {
   const { clock } = engine(on, c => {
-    if (c.script === 'metrics') {
+    if (c.script === 'metrics.py') {
       throw new Error('the disk is full')
     }
 

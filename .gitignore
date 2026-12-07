@@ -1,4 +1,5 @@
 __pycache__/
+*.pyc
 .DS_Store
 
 # Types Claude Code generates when it loads the mod

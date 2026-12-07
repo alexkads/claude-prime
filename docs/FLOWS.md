@@ -1,6 +1,6 @@
 # How to create a flow
 
-A flow is a folder with a `machine.toml` file that describes the steps. Each step is a Claude **subagent** or a **command** that runs on your computer. The outputs of one step become inputs of the next ones.
+A flow is a folder with a `machine.toml` file that describes the steps. Each step is a Claude **subagent** or a **Python function**. The outputs of one step become inputs of the next ones.
 
 Use a flow when the same work repeats and has clear steps. For a one-off task, asking Claude directly is simpler.
 
@@ -22,7 +22,7 @@ This flow summarizes each Markdown file in a folder and joins everything in a si
 .claude/flows/summarize-texts/
 ├── machine.toml
 ├── nodes/
-│   └── files.sh
+│   └── files.py
 └── prompts/
     ├── join.md
     └── summarize.md
@@ -41,8 +41,8 @@ folder = { type = "text", default = ".", description = "Folder with the files" }
 
 [states.find]
 entry = true
-kind = "command"
-run = 'bash "$PRIME_FLOW_DIR/nodes/files.sh"'
+kind = "python"
+run = "nodes/files.py:find"
 outputs = { files = "list[text]" }
 next = "summarize"
 
@@ -60,17 +60,17 @@ inputs = { summaries = "summarize.summary" }
 outputs = { text = "text" }
 ```
 
-`nodes/files.sh`, which uses [jq](https://jqlang.org) to read and write JSON:
+`nodes/files.py`:
 
-```bash
-set -euo pipefail
-folder=$(jq -r .folder)
-files=$(find "$folder" -maxdepth 1 -name '*.md' | sort)
-if [ -z "$files" ]; then
-  echo "no .md file in the folder" >&2
-  exit 1
-fi
-printf '%s\n' "$files" | jq -R . | jq -s '{files: .}'
+```python
+from pathlib import Path
+
+
+def find(inputs):
+    found = sorted(str(p) for p in Path(inputs["folder"]).glob("*.md"))
+    if not found:
+        raise ValueError("no .md file in the folder")
+    return {"files": found}
 ```
 
 `prompts/summarize.md`:
@@ -97,29 +97,16 @@ Check it first, approve it, then run it:
 
 What happens:
 
-1. `find` runs the script, which returns the list of files.
+1. `find` runs in Python and returns the list of files.
 2. `summarize` runs once for each item of the list, with the subagents in parallel. `max = 5` is the most it runs: with more files, the result says how many were left out.
 3. `join` starts when all of them have finished and receives every summary.
 4. The result of the last step arrives in the conversation.
-
-## Command steps
-
-A command step runs its `run` with `bash`, in the folder of the project:
-
-- it gets the inputs and the parameters as one JSON object on stdin;
-- it answers the outputs as one JSON object on stdout, one key per output;
-- what it writes to stderr only shows when it fails;
-- it fails when it exits with a code other than 0, when stdout is not a JSON object, or when its time runs out. Then the whole group of processes it started is stopped.
-
-Two variables help: `PRIME_FLOW_DIR` is the folder of the flow, for the scripts that come with it, and `PRIME` is the program of the mod. Any language works, as long as it reads and writes JSON: `bash` with `jq`, `node`, a program of yours. A command step cannot have a `file` output: only what a subagent delivers is copied.
-
-Flows written for an older version used `kind = "python"`. Those steps no longer exist: `/flow check` points them out, and each one becomes a command step.
 
 ## Parameters
 
 Parameters live in `[params]` and are filled in on the command line, as `name=value`. A value goes up to the next `name=`, so it can have spaces. If only one parameter is required, you can write the value directly, without the name.
 
-Every parameter can be used in the prompts, as `{{folder}}`, and reaches the command steps.
+Every parameter can be used in the prompts, as `{{folder}}`, and reaches the Python functions.
 
 ## Types
 
@@ -150,7 +137,7 @@ An output or a field of a record is required, unless its type ends with `?`. To 
 outputs = { text = "text", risk = { type = "text?", description = "What may break, if anything." } }
 ```
 
-The subagent may leave `risk` out. A command may too, or answer `null` in it. The step that reads it writes `risk = "write.risk?"`, and gets `(no value)` in the prompt, or `null` in the JSON of a command. An optional output cannot choose a `route`.
+The subagent may leave `risk` out. A Python function may too, or return `None` in it. The step that reads it writes `risk = "write.risk?"`, and gets `(no value)` in the prompt, or `None` in Python. An optional output cannot choose a `route`.
 
 ## What a step can have
 
@@ -158,7 +145,7 @@ The subagent may leave `risk` out. A command may too, or answer `null` in it. Th
 | --- | --- |
 | `entry = true` | It is the first step |
 | `agent` | Subagent step: `prompt` and, if you want, `model`, `rubric`, `role` and `name`, which is what the list of subagents shows |
-| `kind = "command"` and `run` | Command step: a line that `bash` runs. See [Command steps](#command-steps) |
+| `kind = "python"` and `run` | Python step: `file.py:function`. The function receives a `dict` and returns another |
 | `inputs` | Where each input comes from: `step.output`. With `?` at the end, the input may have no value |
 | `outputs` | The outputs, their types and, if you want, a description of each one |
 | `next` | The next step, or a list of steps that start together |
@@ -214,8 +201,8 @@ max_entries = 3
 route = { on = "decision", accept = "publish", redo = "write" }
 
 [states.publish]
-kind = "command"
-run = 'jq "{final: .text}"'
+kind = "python"
+run = "nodes/publish.py:publish"
 inputs = { text = "write.text" }
 outputs = { final = "text" }
 ```
@@ -244,7 +231,7 @@ The limits of the whole flow live in `[run]`:
 | `budget` | Total time | no limit |
 | `failure_policy` | Policy of the steps that do not state their own | `escalate` |
 
-A flow has 100 steps at most. A command step has 60 seconds by default and 9 minutes at most. When a limit of the flow runs out, the flow pauses, and `/flow resume` gives it another quota.
+A flow has 100 steps at most. A Python step has 60 seconds by default and 9 minutes at most. When a limit of the flow runs out, the flow pauses, and `/flow resume` gives it another quota.
 
 ## When the session closes
 
@@ -277,7 +264,7 @@ The format began as the one of `pa-factory`, from [Prime Agent](https://github.c
 
 ## Before running someone else's flow
 
-Command steps run without asking for permission, with the same access you have on the computer. Read the `run` of each step, and the scripts it calls, first.
+Python steps run without asking for permission, with the same access you have on the computer. Read the `.py` files first.
 
 That is why a flow in `.claude/flows` of the project asks for your approval. `/flow run` then shows the steps, the files and what changed in each one since the last approval. The button approves exactly the files shown, even if the folder has changed in the meantime: in that case, it asks again.
 
@@ -285,4 +272,4 @@ There is no button when a file cannot be shown whole: a binary, one with invisib
 
 The mod keeps a copy of what you approved and compares every file before each run. If one changed, even in a comment, nothing runs until you approve again. Flows in `~/.claude/flows` and the ones that come with the mod do not ask.
 
-The approval covers the folder of the flow. A command can still call other files of the project or programs of the computer, and those are not compared.
+The approval covers the folder of the flow. A step can still import other Python files of the project, and those are not compared. They come last in the search, so they cannot take the place of a module of Python itself.

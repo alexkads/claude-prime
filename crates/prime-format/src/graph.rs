@@ -196,7 +196,7 @@ impl<'a> Graph<'a> {
         let Some(foreach) = &state.foreach else {
             return;
         };
-        if matches!(state.work, Work::Command(_)) {
+        if matches!(state.work, Work::Python(_)) {
             let message = say!(
                 "only a step with a subagent can have foreach",
                 "só uma etapa com subagente pode ter foreach",
@@ -370,9 +370,9 @@ impl<'a> Graph<'a> {
             other => {
                 let kind = describe(other);
                 let message = say!(
-                    "a route switches on an enum or a bool, not on this ({kind}); compute the choice in a command step",
-                    "um route escolhe por um enum ou um bool, não por isto ({kind}); calcule a escolha em uma etapa de comando",
-                    "un route elige por un enum o un bool, no por esto ({kind}); calcula la elección en un paso de comando"
+                    "a route switches on an enum or a bool, not on this ({kind}); compute the choice in a Python step",
+                    "um route escolhe por um enum ou um bool, não por isto ({kind}); calcule a escolha em uma etapa Python",
+                    "un route elige por un enum o un bool, no por esto ({kind}); calcula la elección en un paso de Python"
                 );
                 self.report(state, "route.on", message);
                 None

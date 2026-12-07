@@ -158,7 +158,7 @@ fn is_state_id(text: &str) -> bool {
     text.len() <= 64 && types::is_word(text) && !text.contains('_')
 }
 
-/// A name usable as a variable and a prompt placeholder.
+/// A name usable as a Python identifier and a prompt placeholder.
 pub(crate) fn is_identifier(text: &str) -> bool {
     let mut chars = text.chars();
     chars

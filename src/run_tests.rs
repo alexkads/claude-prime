@@ -26,8 +26,8 @@ max_entries = 2
 next = "judge"
 
 [states.judge]
-kind = "command"
-run = "sh nodes/n.sh"
+kind = "python"
+run = "nodes/n.py:f"
 join = ["a", "b"]
 inputs = { a = "a.score", b = "b.score" }
 outputs = { action = "enum(accept, redo)", changes = "text" }
@@ -42,8 +42,8 @@ outputs = { text = "text" }
 
 const LIST: &str = r#"
 [states.list]
-kind = "command"
-run = "sh nodes/n.sh"
+kind = "python"
+run = "nodes/n.py:f"
 entry = true
 outputs = { items = "list[text]" }
 next = "each"
@@ -94,7 +94,7 @@ impl Scene {
         let flow = dir.join("test");
         fs::create_dir_all(flow.join("nodes")).unwrap();
         fs::write(flow.join("p.md"), "Do it.").unwrap();
-        fs::write(flow.join("nodes/n.sh"), "printf '{}'\n").unwrap();
+        fs::write(flow.join("nodes/n.py"), "def f(e):\n    return {}\n").unwrap();
         fs::write(
             flow.join("machine.toml"),
             format!("format = 1\nname = \"test\"\nversion = 1\ndescription = \"t\"\n[run]\n{run}\n{states}"),
@@ -172,7 +172,7 @@ impl Scene {
         });
     }
 
-    fn command(&mut self, key: &str, values: Value) {
+    fn python(&mut self, key: &str, values: Value) {
         self.event(Event::Outcome {
             key: key.into(),
             values: Some(values),
@@ -203,7 +203,7 @@ fn a_loop_redoes_the_work_with_the_changes_and_the_join_waits_for_both() {
     assert!(c.keys().is_empty());
     c.agent("2.0.1", json!({ "score": 4 }));
     assert_eq!(c.actions[0]["inputs"], json!({ "a": 3, "b": 4 }));
-    c.command("3.0.1", json!({ "action": "redo", "changes": "shorten" }));
+    c.python("3.0.1", json!({ "action": "redo", "changes": "shorten" }));
     assert!(c.actions[0]["prompt"].as_str().unwrap().contains("shorten"));
     c.agent("4.0.1", json!({ "plan": "v2" }));
     c.agent("5.0.1", json!({ "score": 9 }));
@@ -213,7 +213,7 @@ fn a_loop_redoes_the_work_with_the_changes_and_the_join_waits_for_both() {
     );
     c.agent("6.0.1", json!({ "score": 8 }));
     assert_eq!(c.actions[0]["inputs"], json!({ "a": 9, "b": 8 }));
-    c.command("7.0.1", json!({ "action": "accept", "changes": "" }));
+    c.python("7.0.1", json!({ "action": "accept", "changes": "" }));
     assert!(c.actions[0]["prompt"].as_str().unwrap().contains("v2"));
     c.agent("8.0.1", json!({ "text": "finished" }));
     assert_eq!(c.status(), "completed");
@@ -233,7 +233,7 @@ fn a_blocked_loop_shows_in_the_notice() {
     c.agent("0.0.1", json!({ "plan": "v1" }));
     c.agent("1.0.1", json!({ "score": 3 }));
     c.agent("2.0.1", json!({ "score": 4 }));
-    c.command("3.0.1", json!({ "action": "redo", "changes": "x" }));
+    c.python("3.0.1", json!({ "action": "redo", "changes": "x" }));
     assert_eq!(c.status(), "completed");
     assert!(
         c.r["notice"]
@@ -246,7 +246,7 @@ fn a_blocked_loop_shows_in_the_notice() {
 #[test]
 fn one_agent_per_item_with_parallel_and_item_limits() {
     let mut c = Scene::new("max_parallel = 2", LIST);
-    c.command("0.0.1", json!({ "items": ["x", "y", "z", "extra"] }));
+    c.python("0.0.1", json!({ "items": ["x", "y", "z", "extra"] }));
     assert_eq!(c.keys(), ["1.0.1", "1.1.1"]);
     c.agent("1.1.1", json!({ "score": "B", "weight": 2 }));
     assert_eq!(c.keys(), ["1.2.1"]);
@@ -274,8 +274,8 @@ outputs = { text = "text", risk = { type = "text?", description = "What may brea
 next = "two"
 
 [states.two]
-kind = "command"
-run = "sh nodes/n.sh"
+kind = "python"
+run = "nodes/n.py:f"
 inputs = { risk = "one.risk?" }
 outputs = { note = "text?" }
 next = "three"
@@ -291,7 +291,7 @@ outputs = { link = "text?" }
     assert!(prompt.contains("Without the delivery the step fails"));
     c.agent("0.0.1", json!({ "text": "ok", "risk": null }));
     assert_eq!(c.actions[0]["inputs"], json!({ "risk": null }));
-    c.command("1.0.1", json!({ "note": null }));
+    c.python("1.0.1", json!({ "note": null }));
     let prompt = c.actions[0]["prompt"].as_str().unwrap();
     assert!(prompt.contains("### note\n\n(no value)"));
     assert!(!prompt.contains("Without the delivery"));
@@ -320,14 +320,14 @@ fn what_the_model_reads_stays_in_english() {
 #[test]
 fn an_empty_list_goes_straight_through() {
     let mut c = Scene::new("", LIST);
-    c.command("0.0.1", json!({ "items": [] }));
+    c.python("0.0.1", json!({ "items": [] }));
     assert_eq!(c.keys(), ["2.0.1"]);
 }
 
 #[test]
 fn a_wrong_delivery_names_the_field_and_a_partial_one_says_what_is_missing() {
     let mut c = Scene::new("", LIST);
-    c.command("0.0.1", json!({ "items": ["x"] }));
+    c.python("0.0.1", json!({ "items": ["x"] }));
     assert!(
         c.deliver("1.0.1", json!({ "weight": "many" }))
             .unwrap()
@@ -356,7 +356,7 @@ fn retries_and_ignores_the_result_of_the_old_attempt() {
 #[test]
 fn a_failure_pauses_and_resume_redoes_only_it() {
     let mut c = Scene::new("", LIST);
-    c.command("0.0.1", json!({ "items": ["x", "y"] }));
+    c.python("0.0.1", json!({ "items": ["x", "y"] }));
     c.end("1.0.1", "crashed");
     assert_eq!(c.status(), "paused");
     assert!(c.r["notice"].as_str().unwrap().contains("crashed"));
@@ -374,7 +374,7 @@ fn continue_goes_on_without_the_failed_step() {
         .replace("each.score\"", "each.score?\"")
         .replace("each.weight\"", "each.weight?\"");
     let mut c = Scene::new("failure_policy = \"continue\"", &states);
-    c.command("0.0.1", json!({ "items": ["x"] }));
+    c.python("0.0.1", json!({ "items": ["x"] }));
     c.end("1.0.1", "crashed");
     assert!(
         c.actions[0]["prompt"]
@@ -388,7 +388,7 @@ fn continue_goes_on_without_the_failed_step() {
 
     // Without the required input, the next step fails too.
     let mut c = Scene::new("failure_policy = \"continue\"", LIST);
-    c.command("0.0.1", json!({ "items": ["x"] }));
+    c.python("0.0.1", json!({ "items": ["x"] }));
     c.end("1.0.1", "crashed");
     assert_eq!((c.status(), c.keys().len()), ("failed", 0));
 }
@@ -396,7 +396,7 @@ fn continue_goes_on_without_the_failed_step() {
 #[test]
 fn fail_fast_and_stop_cancel_what_is_running() {
     let mut c = Scene::new("failure_policy = \"fail_fast\"", LIST);
-    c.command("0.0.1", json!({ "items": ["x", "y"] }));
+    c.python("0.0.1", json!({ "items": ["x", "y"] }));
     c.end("1.0.1", "crashed");
     assert_eq!(c.status(), "failed");
     assert_eq!(
@@ -423,7 +423,7 @@ fn fail_fast_and_stop_cancel_what_is_running() {
 #[test]
 fn an_interrupted_flow_resumes_only_what_was_missing() {
     let mut c = Scene::new("max_parallel = 2", LIST);
-    c.command("0.0.1", json!({ "items": ["x", "y", "z"] }));
+    c.python("0.0.1", json!({ "items": ["x", "y", "z"] }));
     c.agent("1.0.1", json!({ "score": "A", "weight": 1 }));
     // Part of a delivery does not survive: the next subagent delivers everything.
     c.deliver("1.1.1", json!({ "score": "old" }));
@@ -474,17 +474,17 @@ fn an_interrupted_flow_resumes_only_what_was_missing() {
 }
 
 #[test]
-fn an_interrupted_command_step_runs_again_and_a_failure_keeps_its_reason() {
+fn an_interrupted_python_step_runs_again_and_a_failure_keeps_its_reason() {
     let mut c = Scene::new("", LIST);
     c.event(Event::Interrupt {
         reason: "the session ended".into(),
     });
     assert_eq!(c.r["view"]["steps"][0]["progress"], "queued");
-    c.command("0.0.1", json!({ "items": ["late"] }));
+    c.python("0.0.1", json!({ "items": ["late"] }));
     assert_eq!((c.status(), c.keys().len()), ("paused", 0));
     c.event(Event::Resume);
     assert_eq!(c.keys(), ["0.0.2"]);
-    c.command("0.0.2", json!({ "items": ["x", "y"] }));
+    c.python("0.0.2", json!({ "items": ["x", "y"] }));
     c.end("1.0.1", "crashed");
     c.event(Event::Interrupt {
         reason: "the session ended".into(),
@@ -497,7 +497,7 @@ fn an_interrupted_command_step_runs_again_and_a_failure_keeps_its_reason() {
 #[test]
 fn limits_pause_and_resume_grants_another_quota() {
     let mut c = Scene::new("max_children = 1", LIST);
-    c.command("0.0.1", json!({ "items": ["x", "y"] }));
+    c.python("0.0.1", json!({ "items": ["x", "y"] }));
     assert_eq!((c.status(), c.keys().len()), ("paused", 1));
     c.agent("1.0.1", json!({ "score": "A", "weight": 1 }));
     c.event(Event::Resume);

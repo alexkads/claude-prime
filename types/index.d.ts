@@ -60,7 +60,7 @@ export type StopWhy =
 
 /**
  * What the metrics may keep, when the person turns them on. Only numbers and words of a closed list: never a
- * text, a command, a name or a path. `prime metrics`, in `src/metrics.rs`, has the same list and refuses the rest.
+ * text, a command, a name or a path. `scripts/metrics.py` has the same list and refuses the rest.
  */
 export type Metric =
   | { kind: 'gate'; result: 'passed' | 'failed' | 'skipped' | 'error'; seconds: number; attempt: number; autonomous: boolean }
@@ -147,7 +147,7 @@ export type Approval = {
   folder: string
   /** The copy with exactly the files shown. */
   shown: string
-  steps: { id: string; work: string; command: boolean; next: string }[]
+  steps: { id: string; work: string; python: boolean; next: string }[]
   files: { name: string; change: 'new' | 'changed' | 'removed' | 'same'; diff: string }[]
   /** Files the card cannot show: with any, there is no button to approve. */
   hidden: string[]
