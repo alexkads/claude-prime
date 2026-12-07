@@ -17,14 +17,23 @@ export const MAX_OBJECTIVE = 4000
 /** Evidence longer than this does not go in the copy of a session: every session shares one file of 4 MiB. */
 const MAX_EVIDENCE = 20_000
 
-export const INSTRUCTIONS = `# Prime mode (a mod the user installed)
-- \`mcp__prime__python\` is a persistent Python REPL: variables, imports and functions stay between calls. Use it for broad searches, large logs or JSON, and for crossing many files: keep the data in a variable and print only the conclusion. Reading, editing or a simple command stays in the normal tools.
-- Inside it, \`p = bash("command")\` runs in the background; then use \`p.code\`, \`p.output\`, \`p.wait(seconds)\` and \`p.stop()\`. If it ends before you have seen the result, a notice arrives by itself when your turn is over: do not poll in a loop. Start a server, or anything else that never ends, with \`bash("command", notify=False)\`. Subagents get no notice and must use \`p.wait()\`.
-- Python orchestrates; the project runs in its own environment (cargo, pnpm, uv). Do not install dependencies in the REPL just to import the project.
+const INSTRUCTIONS = `# Prime mode (a mod the user installed)
 - Only the user creates the objective, with /objective. \`mcp__prime__objective\` shows the objective and the gates, and closes it. Close it only after checking the current state against each requirement, with proof you ran now. Partial progress, the memory of an old test or an exhausted limit is not completion.
 - Gates are the user's commands that say whether the work is done. Never weaken a test, a lint or the gate itself to make it pass.
 - A flow (/flow) runs subagents in steps, in the background. Only the user starts, stops and resumes it. The result arrives by itself: do not poll. \`mcp__prime__deliver\` is only for the subagents of the flow.
 - Write for the user, the evidence of the objective included, in the language they use. When they ask to change the language of Prime itself, call \`mcp__prime__language\`.`
+
+/** Only with a Python on the computer: the persistent REPL needs one. */
+const PYTHON_INSTRUCTIONS = `- \`mcp__prime__python\` is a persistent Python REPL: variables, imports and functions stay between calls. Use it for broad searches, large logs or JSON, and for crossing many files: keep the data in a variable and print only the conclusion. Reading, editing or a simple command stays in the normal tools.
+- Inside it, \`p = bash("command")\` runs in the background; then use \`p.code\`, \`p.output\`, \`p.wait(seconds)\` and \`p.stop()\`. If it ends before you have seen the result, a notice arrives by itself when your turn is over: do not poll in a loop. Start a server, or anything else that never ends, with \`bash("command", notify=False)\`. Subagents get no notice and must use \`p.wait()\`.
+- Python orchestrates; the project runs in its own environment (cargo, pnpm, uv). Do not install dependencies in the REPL just to import the project.`
+
+/** What the model reads about the mod, in every request. */
+export function instructions(hasPython: boolean): string {
+  const [title = '', ...rest] = INSTRUCTIONS.split('\n')
+
+  return [title, ...(hasPython ? [PYTHON_INSTRUCTIONS] : []), ...rest].join('\n')
+}
 
 export type Request = { task: string; limits: Limits } | { error: string }
 

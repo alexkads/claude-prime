@@ -6,7 +6,6 @@ import type { Choice, Messages } from './languages'
 import type { Activity, Approval, Autonomous, CardBody, Evidence, Gate, Metric, MetricsReport, Notice, Objective, StopWhy, View } from '../types'
 import {
   GATE_MINUTES,
-  INSTRUCTIONS,
   MAX_OBJECTIVE,
   RETRIES,
   TOKEN_CHOICES,
@@ -21,6 +20,7 @@ import {
   flowTitle,
   gatesCard,
   initialText,
+  instructions,
   isActive,
   isRefusal,
   keepCards,
@@ -446,6 +446,55 @@ async function tokensCommand($: EngineInterface, text: string, isUser: boolean):
   return b ? `${m.tokens.line(budgetText(m, b))}\n${m.tokens.howToChange}` : m.tokens.notAsked
 }
 
+/** Where the mod finds the program `prime`: the script downloads or builds it the first time. */
+function programPath($: EngineInterface): string {
+  return `${$.plugin.root}/scripts/prime`
+}
+
+/** Exit code of `scripts/prime` when it could not get the program: its message is for the person, as it is. */
+const NO_PROGRAM = 3
+
+async function programEnv($: EngineInterface): Promise<Record<string, string>> {
+  return { ...(await $.process.hookEnv()), PRIME_LANGUAGE: m.code }
+}
+
+function programError(command: string, code: number | string | null, stderr: string): Error {
+  return new Error(code === NO_PROGRAM ? stderr.trim() : m.exited(`prime ${command}`, code, stderr.slice(-1500)))
+}
+
+/** One JSON request to a command of the program, one JSON response back. */
+async function prime<T>(
+  $: EngineInterface,
+  command: string,
+  request: unknown,
+  seconds: number,
+  { ifReady = false } = {},
+): Promise<T> {
+  // --if-ready: a program already there, of this version or another; with none, an empty answer.
+  const r = await $.process.run([programPath($), ...(ifReady ? ['--if-ready'] : []), command], {
+    stdin: JSON.stringify(request),
+    env: await programEnv($),
+    timeoutMs: Math.min(seconds * 1000, 600_000),
+  })
+
+  if (r.exitCode !== 0) {
+    throw programError(command, r.exitCode, r.stderr)
+  }
+
+  return JSON.parse(r.stdout) as T
+}
+
+/**
+ * Whether this computer has a Python for the persistent REPL. Only that tool needs it: the rest of the mod is in
+ * the program. Asked once per session, through the script, which avoids the macOS stub that offers to install it.
+ */
+async function hasPythonHere($: EngineInterface): Promise<boolean> {
+  const r = await $.process.run([programPath($), '--has-python'], { timeoutMs: 20_000 }).catch(() => null)
+
+  return r?.exitCode === 0
+}
+
+/** The persistent REPL, in Python: it is where Python saves tokens, keeping large data out of the conversation. */
 async function python<T>($: EngineInterface, args: string[], request: unknown, seconds: number): Promise<T> {
   const script = `${$.plugin.root}/scripts/${args[0]}`
   const r = await $.process.run(['python3', script, ...args.slice(1)], {
@@ -464,9 +513,9 @@ async function python<T>($: EngineInterface, args: string[], request: unknown, s
 /** In a spawn, because process.run stops at ten minutes. */
 async function runGate($: EngineInterface, request: Record<string, unknown>): Promise<GateResult> {
   const child = $.process.spawn({
-    argv: ['python3', `${$.plugin.root}/scripts/gate.py`],
+    argv: [programPath($), 'gate'],
     input: JSON.stringify({ ...request, language: m.code }),
-    env: await $.process.hookEnv(),
+    env: await programEnv($),
   })
   const text = { stdout: '', stderr: '' }
 
@@ -475,7 +524,7 @@ async function runGate($: EngineInterface, request: Record<string, unknown>): Pr
 
     if (piece.done) {
       if (piece.value.code !== 0) {
-        throw new Error(m.exited('gate.py', piece.value.code ?? piece.value.signal, text.stderr.slice(-1500)))
+        throw programError('gate', piece.value.code ?? piece.value.signal, text.stderr)
       }
 
       return JSON.parse(text.stdout) as GateResult
@@ -498,7 +547,7 @@ function record($: EngineInterface, event: Metric): void {
   const session = $.session.id().catch(() => '')
   void inMetricOrder(async () => {
     if (await areMetricsOn($)) {
-      await python($, ['metrics.py'], { op: 'record', session: await session, model: about, event }, 10)
+      await prime($, 'metrics', { op: 'record', session: await session, model: about, event }, 10)
     }
   }).catch(() => undefined)
 }
@@ -551,7 +600,7 @@ async function metricsCommand($: EngineInterface, text: string, isUser: boolean)
   }
 
   if (text === 'clear') {
-    await inMetricOrder(() => python($, ['metrics.py'], { op: 'clear' }, 10))
+    await inMetricOrder(() => prime($, 'metrics', { op: 'clear' }, 10))
 
     return m.metrics.cleared
   }
@@ -560,7 +609,7 @@ async function metricsCommand($: EngineInterface, text: string, isUser: boolean)
     return m.metrics.unknown(text)
   }
 
-  return metricsText(m, await areMetricsOn($), await inMetricOrder(() => python<MetricsReport>($, ['metrics.py'], { op: 'report' }, 30)))
+  return metricsText(m, await areMetricsOn($), await inMetricOrder(() => prime<MetricsReport>($, 'metrics', { op: 'report' }, 30)))
 }
 
 /** Writes down what Prime did. It is only for the eyes: without it, the work goes on the same. */
@@ -610,7 +659,9 @@ async function setPending($: EngineInterface, pending: number, commands: string[
 }
 
 async function shutDownRepl($: EngineInterface, session: string): Promise<void> {
-  await python($, ['repl.py', 'shutdown'], { session }, 20)
+  if (await pythonHere($)) {
+    await python($, ['repl.py', 'shutdown'], { session }, 20)
+  }
 }
 
 /** While the conversation is idle, waits for a bash() of the REPL to end and tells the model. */
@@ -982,7 +1033,7 @@ async function advance($: EngineInterface): Promise<void> {
 
 type Action =
   | { type: 'agent'; key: string; description: string; model: string | null; prompt: string }
-  | { type: 'python'; key: string; timeout: number }
+  | { type: 'command'; key: string; timeout: number }
   | { type: 'cancel'; agent: string }
 
 type StepResult = {
@@ -1002,7 +1053,7 @@ let deadline: Timer | undefined
 let recovered = Promise.resolve()
 
 async function program<T>($: EngineInterface, request: Record<string, unknown>): Promise<T> {
-  const r = await python<T & { error?: string }>($, ['flow.py'], { ...request, language: m.code }, 600)
+  const r = await prime<T & { error?: string }>($, 'flow', { ...request, language: m.code }, 600)
 
   if (r.error !== undefined) {
     throw new Error(r.error)
@@ -1042,8 +1093,8 @@ async function apply($: EngineInterface, run: string, r: StepResult): Promise<vo
   for (const action of r.actions) {
     if (action.type === 'cancel') {
       await $.tool.call({ tool: 'TaskStop', task_id: action.agent }).catch(() => undefined)
-    } else if (action.type === 'python') {
-      detach($, pythonStep($, run, action))
+    } else if (action.type === 'command') {
+      detach($, commandStep($, run, action))
     } else {
       await startAgent($, run, action)
     }
@@ -1089,9 +1140,9 @@ async function startAgent($: EngineInterface, run: string, action: Action & { ty
   await step($, run, { type: 'started', key, agent })
 }
 
-async function pythonStep($: EngineInterface, run: string, action: Action & { type: 'python' }): Promise<void> {
+async function commandStep($: EngineInterface, run: string, action: Action & { type: 'command' }): Promise<void> {
   const { key } = action
-  const r = await python<Record<string, unknown>>($, ['step.py'], { ...action, language: m.code }, action.timeout + 30).catch(error => ({
+  const r = await prime<Record<string, unknown>>($, 'step', { ...action, language: m.code }, action.timeout + 30).catch(error => ({
     error: messageOf(error),
   }))
   await notifyFlow($, run, { type: 'outcome', key, ...r })
@@ -1130,12 +1181,13 @@ async function recoverFlow($: EngineInterface): Promise<void> {
     return interruptFlow($)
   }
 
-  // Only Python: the Rust program may not be there yet, and most sessions never use a flow.
-  const { run } = await python<{ run?: string | null }>(
+  // Without downloading: most sessions never use a flow, and with no program there is no run to find.
+  const { run } = await prime<{ run?: string | null }>(
     $,
-    ['flow.py'],
+    'flow',
     { op: 'unfinished', session: await $.session.id(), language: m.code },
     30,
+    { ifReady: true },
   )
 
   if (run) {
@@ -1310,31 +1362,49 @@ async function showAll($: EngineInterface): Promise<string> {
   return summary(m, await read($, objective), await read($, gates), await read($, autonomous), await read($, budget))
 }
 
+/** Whether this computer has a Python for the REPL, asked once per session. */
+let pythonFound: Promise<boolean> | undefined
+
+function pythonHere($: EngineInterface): Promise<boolean> {
+  pythonFound ??= hasPythonHere($)
+
+  return pythonFound
+}
+
+async function registerPython($: EngineInterface): Promise<void> {
+  await $.tool.register({
+    name: 'python',
+    description:
+      'Runs code in a persistent Python REPL: variables, imports and functions stay between calls. Shows what was printed and the value of the last expression. Large output comes back cut, with the path of the full file. bash("command") starts a background process, with .code, .output, .wait(s) and .stop(); if it ends without you seeing it, a notice arrives at the end of the turn. For a server, which never ends, use bash("command", notify=False).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        code: { type: 'string', description: 'Python code' },
+        title: {
+          type: 'string',
+          description: 'What this cell does, in 3 to 8 words, in the language of the user: Prime shows it to them',
+        },
+        timeout: {
+          type: 'number',
+          minimum: 1,
+          maximum: MAX_CELL_TIMEOUT,
+          description: `Seconds until the cell is interrupted (default ${CELL_TIMEOUT})`,
+        },
+      },
+      required: ['code'],
+    },
+    isDeferred: false,
+  })
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await $.tool.register({
-      name: 'python',
-      description:
-        'Runs code in a persistent Python REPL: variables, imports and functions stay between calls. Shows what was printed and the value of the last expression. Large output comes back cut, with the path of the full file. bash("command") starts a background process, with .code, .output, .wait(s) and .stop(); if it ends without you seeing it, a notice arrives at the end of the turn. For a server, which never ends, use bash("command", notify=False).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          code: { type: 'string', description: 'Python code' },
-          title: {
-            type: 'string',
-            description: 'What this cell does, in 3 to 8 words, in the language of the user: Prime shows it to them',
-          },
-          timeout: {
-            type: 'number',
-            minimum: 1,
-            maximum: MAX_CELL_TIMEOUT,
-            description: `Seconds until the cell is interrupted (default ${CELL_TIMEOUT})`,
-          },
-        },
-        required: ['code'],
-      },
-      isDeferred: false,
-    })
+    pythonFound = undefined
+
+    if (await pythonHere($)) {
+      await registerPython($)
+    }
+
     await $.tool.register({
       name: 'objective',
       description:
@@ -1396,7 +1466,7 @@ export const register: Register = on => {
   on('prompt.compose', async ($, e, next) => {
     const { sections } = await next(e)
 
-    return { sections: [...sections, { id: 'prime:mode', text: INSTRUCTIONS, scope: 'session' }] }
+    return { sections: [...sections, { id: 'prime:mode', text: instructions(await pythonHere($)), scope: 'session' }] }
   })
 
   // In tool.run, not in tool.call: this way the normal permission applies to the code.

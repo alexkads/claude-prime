@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use prime_format::Machine;
+use prime_format::{Machine, Work};
 use serde_json::{Value, json};
 
 use prime_format::say;
@@ -84,18 +84,20 @@ pub fn refusal(approved: &Path, machine: &Machine, copy: &Path) -> Result<Option
 
 fn describe(machine: &Machine) -> String {
     let mut text = crate::text::summary(machine);
-    let python: Vec<String> = files(&machine.dir)
-        .unwrap_or_default()
-        .into_keys()
-        .filter(|p| p.extension().is_some_and(|e| e == "py"))
-        .map(|p| p.display().to_string())
+    let commands: Vec<String> = machine
+        .states
+        .iter()
+        .filter_map(|state| match &state.work {
+            Work::Command(call) => Some(format!("\n- {}: {}", state.id, call.line)),
+            Work::Agent(_) => None,
+        })
         .collect();
-    if !python.is_empty() {
+    if !commands.is_empty() {
         text.push_str(&say!(
-            "\nPython that runs without asking for permission: {}",
-            "\nPython que roda sem pedir permissão: {}",
-            "\nPython que se ejecuta sin pedir permiso: {}";
-            python.join(", ")
+            "\nCommands that run on your computer without asking for permission, in the folder of the project:{}",
+            "\nComandos que rodam no seu computador sem pedir permissão, na pasta do projeto:{}",
+            "\nComandos que se ejecutan en tu ordenador sin pedir permiso, en la carpeta del proyecto:{}";
+            commands.concat()
         ));
     }
     text

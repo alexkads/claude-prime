@@ -165,7 +165,7 @@ pub fn steps(machine: &Machine) -> Value {
             json!({
                 "id": state.id,
                 "work": work(state),
-                "python": matches!(state.work, Work::Python(_)),
+                "command": matches!(state.work, Work::Command(_)),
                 "next": next(state),
             })
         })
@@ -182,10 +182,22 @@ fn work(state: &State) -> String {
                 "agente (modelo por defecto)"
             ),
         },
-        Work::Python(p) => format!("Python {}:{}", p.file, p.function),
+        Work::Command(c) => say!("command `{}`", "comando `{}`", "comando `{}`"; short(&c.line)),
     };
     if let Some(each) = &state.foreach {
         text.push_str(&say!(", one per item of {} (up to {})", ", um por item de {} (até {})", ", uno por elemento de {} (hasta {})"; each.over, each.max));
+    }
+    text
+}
+
+/// The first line of a command, cut to fit in one line of the summary.
+fn short(line: &str) -> String {
+    const MAX: usize = 80;
+    let first = line.trim().lines().next().unwrap_or_default();
+    let cut = first.chars().count() > MAX || first.len() < line.trim().len();
+    let mut text: String = first.chars().take(MAX).collect();
+    if cut {
+        text.push('…');
     }
     text
 }

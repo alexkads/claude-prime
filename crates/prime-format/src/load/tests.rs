@@ -52,8 +52,8 @@ max_entries = 3
 next = "triage"
 
 [states.triage]
-kind = "python"
-run = "nodes/triage.py:decide"
+kind = "command"
+run = "sh nodes/triage.sh"
 join = ["review-a", "review-b"]
 inputs = { a = "review-a.verdict", b = "review-b.verdict" }
 outputs = { action = "enum(ship, rework)", rework = "list[finding]" }
@@ -79,8 +79,8 @@ const FILES: &[(&str, &str)] = &[
         "[[rule]]\nid = \"tests.unpinned\"\ncheck = \"Does a test fail without the fix?\"\ndefault = \"blocker\"\n",
     ),
     (
-        "nodes/triage.py",
-        "def decide(inputs):\n    return {\"action\": \"ship\", \"rework\": []}\n",
+        "nodes/triage.sh",
+        "printf '{\"action\": \"ship\", \"rework\": []}'\n",
     ),
 ];
 
@@ -152,10 +152,10 @@ fn every_load_error_names_its_place() {
         (
             &[(
                 "outputs = { url = \"text\" }",
-                "outputs = { from = \"text\" }",
+                "outputs = { Url = \"text\" }",
             )],
             &[],
-            "machine.toml:59: states.ship.outputs.from: \"from\" is a word of Python; use another name",
+            "machine.toml:59: states.ship.outputs.Url: \"Url\" is not a valid name here; use lowercase letters, digits and _",
         ),
         (
             &[(
@@ -192,9 +192,19 @@ fn every_load_error_names_its_place() {
             "machine.toml:57: states.ship.agent.prompt: \"../ship.md\" must be a file inside the folder of the flow, with a relative path",
         ),
         (
-            &[("triage.py:decide", "triage.py:choose")],
+            &[("run = \"sh nodes/triage.sh\"", "run = \"  \"")],
             &[],
-            "machine.toml:49: states.triage.run: there is no function \"choose\" in nodes/triage.py; it has: decide",
+            "machine.toml:49: states.triage.run: write the command line the step runs",
+        ),
+        (
+            &[("kind = \"command\"", "kind = \"python\"")],
+            &[],
+            "machine.toml:48: states.triage.kind: Python steps were removed; write the step as kind = \"command\"",
+        ),
+        (
+            &[("kind = \"command\"\n", "")],
+            &[],
+            "machine.toml:48: states.triage.run: a step with run also needs kind = \"command\"",
         ),
         (
             &[("a = \"review-a.verdict\"", "a = \"review-a.verdikt\"")],
@@ -227,7 +237,7 @@ fn every_load_error_names_its_place() {
         (
             &[("route = { on = \"action\"", "route = { on = \"rework\"")],
             &[],
-            "machine.toml:54: states.triage.route.on: a route switches on an enum or a bool, not on this (a list of finding objects); compute the choice in a Python step",
+            "machine.toml:54: states.triage.route.on: a route switches on an enum or a bool, not on this (a list of finding objects); compute the choice in a command step",
         ),
         (
             &[(
@@ -295,7 +305,7 @@ fn every_load_error_names_its_place() {
                 "rework = \"list[finding]\", report = \"file\" }",
             )],
             &[],
-            "machine.toml:52: states.triage.outputs.report: a Python step cannot have a file output; only what a subagent delivers is copied",
+            "machine.toml:52: states.triage.outputs.report: a command step cannot have a file output; only what a subagent delivers is copied",
         ),
         (
             &[("name = \"judge-b\"", "name = \"judge-a\"")],
@@ -371,11 +381,11 @@ fn every_load_error_names_its_place() {
         ),
         (
             &[(
-                "run = \"nodes/triage.py:decide\"",
-                "run = \"nodes/triage.py:decide\"\nbudget = \"20m\"",
+                "run = \"sh nodes/triage.sh\"",
+                "run = \"sh nodes/triage.sh\"\nbudget = \"20m\"",
             )],
             &[],
-            "machine.toml:50: states.triage.budget: a Python step takes at most 9 minutes",
+            "machine.toml:50: states.triage.budget: a command step takes at most 9 minutes",
         ),
         (
             &[(
@@ -461,10 +471,7 @@ fn an_output_may_be_optional_and_have_a_description() {
 fn flow(states: &str) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let head = "format = 1\nname = \"f\"\nversion = 1\ndescription = \"d\"\n";
-    let files = [
-        ("p.md", "Do it."),
-        ("n.py", "def f(inputs):\n    return {}\n"),
-    ];
+    let files = [("p.md", "Do it.")];
     write_dir(dir.path(), &format!("{head}{states}"), &files);
     match load_machine_dir(dir.path()) {
         Ok(_) => Vec::new(),
@@ -475,8 +482,8 @@ fn flow(states: &str) -> Vec<String> {
 const CHOOSE: &str = r#"
 [states.choose]
 entry = true
-kind = "python"
-run = "n.py:f"
+kind = "command"
+run = "printf '{\"big\": true}'"
 outputs = { big = "bool" }
 route = { on = "big", true = "deep", false = "quick" }
 

@@ -347,7 +347,7 @@ const CHANGE_COLORS = { new: 'success', changed: 'warning', removed: 'error', sa
 export function approvalCard(m: Messages, ui: Ui, a: Approval, press: { approve: Press; refuse: Press }): RenderElement {
   const { Box, Button, Code, Text } = ui
   const isNew = a.files.every(f => f.change === 'new')
-  const hasPython = a.files.some(f => f.name.endsWith('.py'))
+  const hasCommand = a.steps.some(s => s.command)
 
   return (
     <Box flexDirection="column" gap={1} borderStyle="round" paddingX={2}>
@@ -358,7 +358,7 @@ export function approvalCard(m: Messages, ui: Ui, a: Approval, press: { approve:
           {isNew ? m.approval.isNew : m.approval.isChanged}
         </Text>
         {a.request !== a.flow && <Text mono>{`/flow run ${a.request}`}</Text>}
-        {hasPython && <Text color="warning">{m.approval.python}</Text>}
+        {hasCommand && <Text color="warning">{m.approval.command}</Text>}
         <Text dimColor size="footnote">
           {a.folder}
         </Text>
@@ -369,7 +369,7 @@ export function approvalCard(m: Messages, ui: Ui, a: Approval, press: { approve:
         {a.steps.map(s => (
           <Box flexDirection="row" gap={1}>
             <Text weight="medium">{s.id}</Text>
-            <Text color={s.python ? 'warning' : undefined} dimColor={!s.python}>
+            <Text color={s.command ? 'warning' : undefined} dimColor={!s.command}>
               {s.work}
             </Text>
             {s.next !== '' && <Text dimColor>{`→ ${s.next}`}</Text>}
