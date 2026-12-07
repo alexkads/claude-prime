@@ -154,6 +154,31 @@ fn downloads_the_published_program_once() {
 }
 
 #[test]
+fn what_an_older_version_left_does_not_hold_the_download() {
+    let m = Mod::new();
+    m.publish(PROGRAM, &m.code(), PROGRAM);
+    // Before 0.14, the lock was a file with the name of the folder that is the lock now.
+    fs::write(m.data.join("building"), "").unwrap();
+    fs::create_dir_all(m.data.join("programa/abc/bin")).unwrap();
+    let r = m.run(&["gate"], SYSTEM, "en");
+    assert!(r.status.success(), "{}", text(&r.stderr));
+    assert!(!m.data.join("building").exists());
+    assert!(!m.data.join("programa").exists());
+    assert!(!m.data.join("program.lock").exists());
+}
+
+#[test]
+fn a_lock_whose_process_died_is_taken() {
+    let m = Mod::new();
+    m.publish(PROGRAM, &m.code(), PROGRAM);
+    fs::create_dir_all(m.data.join("program.lock")).unwrap();
+    // A pid that cannot be alive: above the largest one the systems give.
+    fs::write(m.data.join("program.lock/pid"), "99999999").unwrap();
+    let r = m.run(&["gate"], SYSTEM, "en");
+    assert!(r.status.success(), "{}", text(&r.stderr));
+}
+
+#[test]
 fn a_program_with_another_sum_does_not_run_and_nothing_is_built() {
     let m = Mod::new();
     m.publish(PROGRAM, &m.code(), "the real one");
