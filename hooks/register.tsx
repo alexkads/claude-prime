@@ -1731,6 +1731,26 @@ export const register: Register = on => {
       return { text: m.autonomous.alreadyOn(progress(m, current)) }
     }
 
+    let created = ''
+
+    if (request.pending) {
+      const previous = await read($, objective)
+
+      if (previous && previous.status !== 'completed') {
+        return { text: m.autonomous.pendingHasObjective }
+      }
+
+      created = m.autonomous.pendingObjective(request.task)
+
+      if (created.length > MAX_OBJECTIVE) {
+        return { text: m.objective.tooLong }
+      }
+
+      await changeObjective($, () => ({ text: created, status: 'active' as const, evidence: [] }))
+      await note($, 'objective', created, 'done', m.objective.status.active)
+      await recordObjective($, 'created')
+    }
+
     const currentObjective = await read($, objective)
 
     if (!request.task && currentObjective?.status !== 'active') {
@@ -1754,12 +1774,14 @@ export const register: Register = on => {
     redraw?.cancel()
     redraw = $.clock.every(REDRAW, () => $.ui.invalidate('ui.render'))
     void $.ui.open({ id: PANE, title: 'Prime' })
-    const text = initialText(m, request.task, currentObjective, await read($, gates))
+    const text = initialText(m, request.task, currentObjective, await read($, gates), request.pending)
     // In a timer: inside command.run the engine refuses prompt.submit, which would wait for this command to end.
     $.clock.after(0, () => void send($, text).catch(error => stop($, 'error', messageOf(error))))
     const { rounds, turns, minutes, tokens } = request.limits
 
-    return { text: m.autonomous.started(rounds, turns, minutes, tokens) }
+    const started = m.autonomous.started(rounds, turns, minutes, tokens)
+
+    return { text: created ? `${m.autonomous.pendingStarted(created)}\n${started}` : started }
   })
 
   on('command.run', { command: 'refine' }, async ($, e) => {

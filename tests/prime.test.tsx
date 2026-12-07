@@ -218,9 +218,39 @@ test('reads the options of /autonomous', () => {
   expect(parseRequest(LANGUAGES.en, '--rounds 5 --minutes 10 fix the --flag')).toEqual({
     task: 'fix the --flag',
     limits: { rounds: 5, turns: 12, minutes: 10, tokens: 80_000 },
+    pending: false,
   })
+  expect(parseRequest(LANGUAGES.en, '--rounds 4 --pending the issues --pending')).toEqual({
+    task: 'the issues --pending',
+    limits: { rounds: 4, turns: 60, minutes: 120, tokens: 400_000 },
+    pending: true,
+  })
+  expect(parseRequest(LANGUAGES.en, '--pending')).toMatchObject({ task: '', pending: true })
+  expect(parseRequest(LANGUAGES.en, '--pendingx')).toHaveProperty('error')
   expect(parseRequest(LANGUAGES.en, '--rounds zero')).toHaveProperty('error')
   expect(parseRequest(LANGUAGES.en, '--laps 3')).toHaveProperty('error')
+})
+
+test('/autonomous --pending sets its own objective and finds the pending items', async ($, on) => {
+  const { sent, clock } = engine(on, () => passes)
+  const r = await command($, 'autonomous', '--pending TODO.md')
+  await clock.settle()
+  expect(r.text).toContain('Objective set: Resolve the pending items of this project (TODO.md)')
+  expect(r.text).toContain('10 rounds, 60 turns, 120 minutes, 400000 tokens')
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toContain('work through the pending items')
+  expect(sent[0]).toContain('in: TODO.md')
+  expect(sent[0]).toContain('Objective: Resolve the pending items')
+  expect((await command($, 'objective', '')).text).toContain('Objective (active): Resolve the pending items')
+})
+
+test('/autonomous --pending does not replace an objective that is open', async ($, on) => {
+  const { sent, clock } = engine(on, () => passes)
+  await command($, 'objective', 'deliver the report')
+  expect((await command($, 'autonomous', '--pending')).text).toContain('There is already an objective')
+  await clock.settle()
+  expect(sent).toHaveLength(0)
+  expect((await command($, 'objective', '')).text).toContain('deliver the report')
 })
 
 test('the python tool returns the output and the error', async ($, on) => {
