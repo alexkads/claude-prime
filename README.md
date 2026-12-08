@@ -29,7 +29,7 @@ In the terminal:
 claude plugin install prime --marketplace alexkads/claude-prime
 ```
 
-Open a new session. A line with **◆ Prime** appears above the prompt: the mod is on. It shows what Prime is doing or the last thing it did, the autonomous mode, the gates, the flow and the objective. Its Panel button opens the same panel as `/prime`.
+Open a new session. `/prime` shows that the mod is on. A line with **◆ Prime** appears above the prompt only while there is something open: autonomous mode, a flow, a gate or a background command running, or an objective that has not closed. Its Panel button opens the same panel as `/prime`.
 
 ## First use
 
@@ -88,8 +88,8 @@ The objective command is not called `/goal` because Claude Code already has a co
 
 ## What you see
 
-- **The line above the prompt** says that the mod is on, what it is doing now and the last thing it did. It has the Panel button and, in autonomous mode, Stop.
-  - If you close it, it only appears while Prime is working, in this session and in the next ones. `/prime line` brings it back for good.
+- **The line above the prompt** appears only while something is open: autonomous mode, a flow, a gate or a background command running, or an objective that has not closed. A Python cell alone does not bring it, and a task that ended takes it away. It has the Panel button and, in autonomous mode, Stop.
+  - If you close it, it only appears while Prime is working, in this session and in the next ones: not for an open objective. `/prime line` brings it back.
   - If you close it while Prime is working, it does not appear again in this session.
   - The rest keeps working, and the panel still has Stop.
 - **A line at the end of each answer that used the Python of Prime** says how many times and for what.
@@ -99,6 +99,16 @@ The objective command is not called `/goal` because Claude Code already has a co
 - **The right-click menu**, only in the desktop app: on a one-line command, "Add as gate"; on selected text, "Set as objective". They write the command in the prompt, and you send it.
 
 Each app paints all this its own way.
+
+## Between one task and the next
+
+When a task ends (its objective closed, or autonomous mode stopped with no objective open), your next message starts a new one. Prime then leaves nothing of the old task in its way:
+
+- The closed objective and the finished run of autonomous mode go away, from the line and from the panel. Their cards stay in the conversation.
+- The gates stay, since you chose them, but lose their results: they run again for real.
+- A `bash()` started before that, which ends later, goes to the panel and is not sent to Claude.
+- `/autonomous <task>` with an objective that a run left open pauses that objective, so the two do not mix. `/objective resume` brings it back.
+- In a task without an objective, gates that already passed before any file changed do not end it: Claude is told so once, and the next check decides.
 
 ## When you open the session again
 

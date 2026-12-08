@@ -31,6 +31,11 @@ export type Autonomous = {
   limits: Limits
   /** Why it stopped. */
   reason: string
+  /**
+   * The digest of the files when it began, with gates and no objective open; null when it cannot be known. Gates that
+   * already passed before anything changed do not say that the new task is done.
+   */
+  baseline?: string | null
 }
 
 /** The new tokens of the session, its subagents and flows included. */

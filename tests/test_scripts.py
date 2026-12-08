@@ -197,6 +197,11 @@ class Gate(unittest.TestCase):
         self.write("new.txt", "b")
         self.assertFalse(self.run_gate("true", after["fingerprint"])["skipped"])
 
+    def test_only_the_fingerprint_runs_nothing(self):
+        r = call("gate.py", command="touch ran.txt", cwd=self.folder, timeout=20, previous=None, only_fingerprint=True)
+        self.assertEqual(r, {"fingerprint": self.run_gate("true")["fingerprint"]})
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "ran.txt")))
+
     def test_outside_git_it_always_runs(self):
         with tempfile.TemporaryDirectory() as outside:
             r = self.run_gate("true", folder=outside)

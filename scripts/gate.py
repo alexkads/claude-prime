@@ -5,6 +5,7 @@ stdout: {"passed", "code", "output", "fingerprint", "skipped"}
 
 If the workspace has not changed since the previous run, the command does not run again
 ("skipped": true). The mod only sends "previous" for a gate that passed. Outside a Git repository, it always runs.
+With "only_fingerprint", nothing runs: it answers only {"fingerprint"}, to know later whether the work changed anything.
 """
 import json
 import os
@@ -78,6 +79,9 @@ def run(command, cwd, timeout, stopped):
 def main():
     request = json.load(sys.stdin)
     before = fingerprint(request["cwd"])
+    if request.get("only_fingerprint"):
+        json.dump({"fingerprint": before}, sys.stdout)
+        return
     if before and before == request.get("previous"):
         json.dump({"skipped": True, "fingerprint": before}, sys.stdout)
         return
