@@ -117,6 +117,12 @@ let justClosed = false
 
 let cardsPlaced = 0
 
+/** When the last task ended and the next one began: what was still running from before is not news to Claude. */
+let pageTurnedAt = 0
+
+/** The open objective outlived a run of autonomous mode: a new task given to /autonomous is something else. */
+let isObjectiveFromBefore = false
+
 /** What the person reads, in their language. */
 let m: Messages = LANGUAGES.en
 
@@ -287,6 +293,7 @@ async function bringBack($: EngineInterface, session: string): Promise<void> {
     $.ui.toast(m.saved.back(back.objective !== null, back.gates.length))
 
     if (back.objective) {
+      isObjectiveFromBefore = back.objective.status === 'active'
       await note($, 'objective', back.objective.text, 'done', m.activity.back)
     }
   }
@@ -647,12 +654,16 @@ async function watchProcesses($: EngineInterface): Promise<void> {
     const r = await python<{ notices: Notice[]; pending?: number; commands?: string[] }>($, ['repl.py', 'collect'], { session }, 20)
     await setPending($, r.pending ?? 0, r.commands ?? [])
 
+    const now = await $.clock.now()
+    // Started before the task in progress: it stays in the panel, and does not pull Claude back to the old one.
+    const fresh = r.notices.filter(n => pageTurnedAt === 0 || now - n.seconds * 1000 >= pageTurnedAt)
+
     for (const n of r.notices) {
       await note($, 'command', n.command, n.code === 0 ? 'done' : 'failed', m.activity.exited(n.code, n.seconds))
     }
 
-    if (r.notices.length > 0) {
-      await $.prompt.submit({ text: noticesText(m, r.notices) })
+    if (fresh.length > 0) {
+      await $.prompt.submit({ text: noticesText(m, fresh) })
 
       return
     }
@@ -845,6 +856,31 @@ async function fillPrompt($: EngineInterface, text: string): Promise<void> {
   }
 }
 
+/**
+ * A task that has ended leaves nothing behind for the next one: its closed objective, its run of autonomous mode
+ * and the results of its gates, which run again for real. The gates themselves stay: the person chose them.
+ */
+async function turnPage($: EngineInterface): Promise<void> {
+  const a = await read($, autonomous)
+  const o = await read($, objective)
+
+  if (isAutonomousOn(a) || isActive(await read($, flow)) || (o?.status !== 'completed' && (a === null || o?.status === 'active'))) {
+    return
+  }
+
+  pageTurnedAt = await $.clock.now()
+
+  if (o?.status === 'completed') {
+    await changeObjective($, () => null)
+  }
+
+  await update($, autonomous, () => null)
+
+  if ((await read($, gates)).some(g => g.passed !== null || g.failures > 0)) {
+    await changeGates($, list => list.map(g => ({ ...g, passed: null, failures: 0, output: '', fingerprint: null })))
+  }
+}
+
 async function stop($: EngineInterface, why: StopWhy, reason: string): Promise<boolean> {
   let wasOn = false
   await update($, autonomous, a => {
@@ -854,6 +890,7 @@ async function stop($: EngineInterface, why: StopWhy, reason: string): Promise<b
   })
 
   if (wasOn) {
+    isObjectiveFromBefore = (await read($, objective))?.status === 'active'
     stopWaiting()
     redraw?.cancel()
     redraw = undefined
@@ -948,7 +985,10 @@ async function advance($: EngineInterface): Promise<void> {
     }
   }
 
-  if (list.length > 0 && !failed && currentObjective?.status !== 'active') {
+  const isUnchanged =
+    a.rounds === 0 && a.baseline != null && (await read($, gates)).every(g => g.fingerprint === a.baseline)
+
+  if (list.length > 0 && !failed && currentObjective?.status !== 'active' && !isUnchanged) {
     await stop($, 'everyGatePassed', m.reasons.everyGatePassed)
     await show(m.card.ended)
 
@@ -977,7 +1017,7 @@ async function advance($: EngineInterface): Promise<void> {
 
   $.ui.status(m.autonomous.statusRound(upcoming.rounds, upcoming.limits.rounds))
   await show(failed ? m.card.errorWentBack : m.card.goesOn)
-  await send($, continueText(m, currentObjective, failed, upcoming, hasPending || backgroundTasks.length > 0))
+  await send($, continueText(m, currentObjective, failed, upcoming, hasPending || backgroundTasks.length > 0, isUnchanged))
 }
 
 type Action =
@@ -1632,6 +1672,7 @@ export const register: Register = on => {
       })
 
       if (changed) {
+        isObjectiveFromBefore = false
         await note($, 'objective', (await read($, objective))?.text ?? '', to === 'active' ? 'done' : 'stopped', m.objective.status[to])
       }
 
@@ -1642,7 +1683,9 @@ export const register: Register = on => {
       return { text: m.objective.tooLong }
     }
 
+    await turnPage($)
     await changeObjective($, () => ({ text, status: 'active' as const, evidence: [] }))
+    isObjectiveFromBefore = false
     await note($, 'objective', text, 'done', m.objective.status.active)
     await recordObjective($, 'created')
 
@@ -1731,7 +1774,17 @@ export const register: Register = on => {
       return { text: m.autonomous.alreadyOn(progress(m, current)) }
     }
 
+    await turnPage($)
     let created = ''
+    let paused = ''
+    const before = await read($, objective)
+
+    if (request.task && !request.pending && before?.status === 'active' && isObjectiveFromBefore) {
+      // A new task, and the objective is what was left of a run that ended: it waits, and does not mix with it.
+      paused = before.text
+      await changeObjective($, o => (o?.status === 'active' ? { ...o, status: 'paused' as const } : o))
+      await note($, 'objective', paused, 'stopped', m.objective.status.paused)
+    }
 
     if (request.pending) {
       const previous = await read($, objective)
@@ -1747,6 +1800,7 @@ export const register: Register = on => {
       }
 
       await changeObjective($, () => ({ text: created, status: 'active' as const, evidence: [] }))
+      isObjectiveFromBefore = false
       await note($, 'objective', created, 'done', m.objective.status.active)
       await recordObjective($, 'created')
     }
@@ -1761,6 +1815,13 @@ export const register: Register = on => {
     const startedAt = await $.clock.now()
     subagentTokens = 0
     await update($, gates, list => list.map(g => ({ ...g, failures: 0, fingerprint: null })))
+    const list = await read($, gates)
+    const baseline =
+      list.length > 0 && currentObjective?.status !== 'active'
+        ? await runGate($, { cwd: await $.session.cwd(), only_fingerprint: true })
+            .then(r => r.fingerprint)
+            .catch(() => null)
+        : null
     await update($, autonomous, () => ({
       phase: 'waiting' as const,
       startedAt,
@@ -1769,6 +1830,7 @@ export const register: Register = on => {
       tokens: 0,
       limits: request.limits,
       reason: '',
+      baseline,
     }))
     await note($, 'autonomous', request.task || currentObjective?.text || '', 'running')
     redraw?.cancel()
@@ -1781,7 +1843,7 @@ export const register: Register = on => {
 
     const started = m.autonomous.started(rounds, turns, minutes, tokens)
 
-    return { text: created ? `${m.autonomous.pendingStarted(created)}\n${started}` : started }
+    return { text: [paused && m.autonomous.pausedBefore(paused), created && m.autonomous.pendingStarted(created), started].filter(Boolean).join('\n') }
   })
 
   on('command.run', { command: 'refine' }, async ($, e) => {
@@ -1842,6 +1904,7 @@ export const register: Register = on => {
 
     if (isFromUser(e.origin)) {
       personAsked()
+      await turnPage($)
     }
 
     return next(e)
@@ -1965,14 +2028,14 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const isOn = isAutonomousOn(await read($, autonomous))
     const commands = await read($, background)
-    const isWorking =
-      isOn ||
-      cells.length > 0 ||
-      commands.length > 0 ||
-      (await read($, running)) !== null ||
-      (await read($, flow))?.view.status === 'running'
+    const f = await read($, flow)
+    const o = await read($, objective)
+    // A Python cell is not here: it is part of the answer, and the line would come and go with each one.
+    const isWorking = isOn || commands.length > 0 || (await read($, running)) !== null || f?.view.status === 'running'
+    // Only what is still open: a closed objective or a finished run has nothing more to say.
+    const isOpen = isWorking || isActive(f) || o?.status === 'active' || o?.status === 'paused'
 
-    if (e.props.hasSurvey || (isLineClosed && (isLineHidden || !isWorking))) {
+    if (e.props.hasSurvey || !isOpen || (isLineClosed && (isLineHidden || !isWorking))) {
       return next(e)
     }
 
@@ -1980,7 +2043,7 @@ export const register: Register = on => {
     const { Box, Button, Text } = ui
     const a = await read($, autonomous)
     const activity = await read($, log)
-    const text = bandText(m, await read($, objective), await read($, gates), a, await read($, flow), activity, commands, await read($, budget))
+    const text = bandText(m, o, await read($, gates), a, f, activity, commands, await read($, budget))
 
     return (
       <Box gap={1}>

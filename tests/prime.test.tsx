@@ -342,7 +342,9 @@ test('a failed gate always runs again, and the attempts run out', async ($, on) 
     await endTurn($, clock)
   }
 
-  expect(calls.map(c => c.request.previous)).toEqual([null, null, null, null])
+  // The first call only takes the digest of the files, so that gates that already passed do not end a new task.
+  expect(calls[0]?.request).toMatchObject({ only_fingerprint: true })
+  expect(calls.slice(1).map(c => c.request.previous)).toEqual([null, null, null, null])
   expect(sent).toHaveLength(5)
   expect(sent[4]).toContain('failed 4 times')
 })
@@ -601,9 +603,13 @@ test('autonomous mode waits for a bash() instead of spending a round', async ($,
       return { notices: [notice], pending: 0 }
     }
 
-    return c.script === 'gate.py' ? passes : { output: '', error: null, pending: 1 }
+    if (c.script === 'gate.py') {
+      return c.request.only_fingerprint ? { fingerprint: 'before' } : passes
+    }
+
+    return { output: '', error: null, pending: 1 }
   })
-  const ranGate = () => calls.some(c => c.script === 'gate.py')
+  const ranGate = () => calls.some(c => c.script === 'gate.py' && !c.request.only_fingerprint)
   await command($, 'gate', 'true')
   await command($, 'autonomous', 'go')
   await clock.settle()
@@ -679,15 +685,20 @@ test('the line above the prompt says that prime is there and what it is doing', 
       },
     } as never)
 
+  // With nothing open, there is no line at all.
+  const empty = await band('desktop')
+  expect(await empty.find({ type: 'Text', text: /◆ Prime/ })).toBeUndefined()
+  await empty.unmount()
+  await command($, 'objective', 'deliver the report')
+
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await band(surface)
     expect(await ui.find({ type: 'Text', text: /◆ Prime/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /ready/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /objective active: deliver the report/ })).toBeDefined()
     expect(await ui.find({ key: 'stop' } as never)).toBeUndefined()
     await ui.unmount()
   }
 
-  await command($, 'objective', 'deliver the report')
   await command($, 'gate', 'false')
   await command($, 'autonomous', '')
   await endTurn($, clock)
@@ -1091,6 +1102,9 @@ test('the line above the prompt closes, stays closed and comes back', async ($, 
     return found
   }
 
+  expect(await isThere()).toBe(false)
+  await command($, 'objective', 'entregar o relatório')
+
   for (const surface of SURFACES) {
     expect(await isThere(surface)).toBe(true)
   }
@@ -1136,17 +1150,21 @@ test('the person sees what Prime is doing and what it did', async ($, on) => {
   const { clock, placed } = engine(on, () => new Promise(resolve => (finish = resolve)))
   const first = cell($, 'x = 1', 'Count the errors')
   const band = await draw($, 'AbovePrompt', BAND)
+  // A cell is part of the answer: alone, it does not bring the line.
+  expect(await has(band, /Python/)).toBe(false)
+  const during = await pane($, 'dock')
 
-  while (!(await has(band, /now: Python: Count the errors/))) {
+  while (!(await has(during, /^running$/))) {
     await Promise.resolve()
   }
 
-  const during = await pane($, 'dock')
-  expect(await has(during, /^running$/)).toBe(true)
   await during.unmount()
+  const again = await pane($, 'dock')
+  expect(await has(again, /^running$/)).toBe(true)
+  await again.unmount()
   finish({ output: 'a\n42 errors\n', error: null, pending: 1, commands: ['cargo build'] })
   await first
-  expect(await has(band, /last: Python: Count the errors · 42 errors/)).toBe(true)
+  expect(await has(band, /Count the errors/)).toBe(false)
   expect(await has(band, /in the background: cargo build/)).toBe(true)
   await band.unmount()
 
@@ -1203,7 +1221,7 @@ test('the panel tells the gates, the objective and why autonomous mode stopped',
 
 test('a closed line comes back only while Prime is working, and can be closed again', async ($, on) => {
   on('ui.render', { component: 'AbovePrompt' }, () => ({ type: 'Text', props: {}, children: [] }) as never)
-  const { clock, toasts } = await portuguese($, on, () => ({ output: '1', error: null }))
+  const { clock, toasts } = await portuguese($, on, () => fails('m1'))
   const isThere = async () => {
     const ui = await draw($, 'AbovePrompt', BAND)
     const found = await button(ui, 'close')
@@ -1217,22 +1235,30 @@ test('a closed line comes back only while Prime is working, and can be closed ag
     await ui.unmount()
   }
 
+  await command($, 'objective', 'entregar o relatório')
+  await command($, 'gate', 'false')
   await close()
   expect(toasts.at(-1)).toContain('só aparece enquanto o Prime trabalha')
   expect(await isThere()).toBe(false)
+  // A Python cell alone does not bring it back: only work that goes on by itself does.
   await cell($, '1', 'Contar')
-  expect(await isThere()).toBe(true)
+  expect(await isThere()).toBe(false)
   await endTurn($, clock)
+  await command($, 'autonomous', '')
+  await clock.settle()
+  expect(await isThere()).toBe(true)
+  await command($, 'autonomous', 'stop')
   expect(await isThere()).toBe(false)
 
-  await cell($, '1', 'Contar')
+  await command($, 'autonomous', '')
+  await clock.settle()
   await close()
   expect(toasts.at(-1)).toContain('fechada nesta sessão')
   expect(await isThere()).toBe(false)
-  await endTurn($, clock)
-  await cell($, '1', 'Contar')
+  await command($, 'autonomous', 'stop')
+  await command($, 'autonomous', '')
+  await clock.settle()
   expect(await isThere()).toBe(false)
-  await endTurn($, clock)
   await command($, 'prime', 'line')
   expect(await isThere()).toBe(true)
 })
@@ -1845,4 +1871,102 @@ test('/prime metrics sums up each version in the language of the person', () => 
   for (const m of Object.values(LANGUAGES)) {
     expect(metricsText(m, false, { file: '', events: 0, groups: [] })).toBe(`${m.metrics.isOff}\n\n${m.metrics.empty}`)
   }
+})
+
+test('a task that ended leaves nothing behind for the next one', async ($, on) => {
+  const { sent, clock } = engine(on, c => (c.request.only_fingerprint ? { fingerprint: 'before' } : passes))
+  const ui = () => draw($, 'AbovePrompt', BAND)
+  await command($, 'objective', 'deliver the report')
+  await command($, 'gate', 'cargo test')
+  await command($, 'autonomous', '')
+  await clock.settle()
+  const evidence = [{ requirement: 'report', proof: 'report.md has 3 pages' }]
+  expect(JSON.stringify(await $.tool.call({ tool: 'mcp__prime__objective', action: 'complete', evidence }))).toContain('completed')
+  await endTurn($, clock)
+  expect((await command($, 'prime', '')).text).toContain('objective completed')
+
+  // The next message is another task: the closed objective, the run and the results of the gates go away.
+  await $.prompt.submit({ text: 'now open the pull request', origin: USER } as never)
+  const text = (await command($, 'prime', '')).text
+  expect(text).toContain('No objective')
+  expect(text).toContain('1. · cargo test')
+  expect(text).toContain('Autonomous mode: off')
+  const band = await ui()
+  expect(await has(band, /◆ Prime/)).toBe(false)
+  await band.unmount()
+  // Only the start of autonomous mode and the message of the person: nothing of the old task was sent.
+  expect(sent).toEqual([expect.stringContaining('deliver the report'), 'now open the pull request'])
+})
+
+test('gates that already passed before anything changed do not end a new task', async ($, on) => {
+  let changed = false
+  const { sent, clock } = engine(on, c =>
+    c.request.only_fingerprint ? { fingerprint: 'm' } : { ...passes, fingerprint: changed ? 'm2' : 'm' },
+  )
+  await command($, 'gate', 'cargo test')
+  await command($, 'autonomous', 'add the export button')
+  await endTurn($, clock)
+  expect(sent).toHaveLength(2)
+  expect(sent[1]).toContain('already passed before the task began')
+  changed = true
+  await endTurn($, clock)
+  expect(sent).toHaveLength(2)
+  expect((await command($, 'prime', '')).text).toContain('every gate passed')
+})
+
+test('a new task does not mix with the objective left open by a run that ended', async ($, on) => {
+  const { sent, clock } = engine(on, () => fails('m1'))
+  await command($, 'objective', 'resolve the pending items')
+  await command($, 'gate', 'false')
+  await command($, 'autonomous', '--rounds 1')
+  await endTurn($, clock)
+  await endTurn($, clock)
+  await endTurn($, clock)
+  const r = await command($, 'autonomous', 'fix the login')
+  await clock.settle()
+  expect(r.text).toContain('is paused, so as not to mix with this task: resolve the pending items')
+  expect(sent.at(-1)).toContain('fix the login')
+  expect(sent.at(-1)).not.toContain('resolve the pending items')
+  expect((await command($, 'objective', '')).text).toContain('Objective (paused): resolve the pending items')
+
+  // Set by the person for this task, the objective goes with it.
+  await command($, 'autonomous', 'stop')
+  await command($, 'objective', 'resume')
+  await command($, 'autonomous', 'start with the tests')
+  await clock.settle()
+  expect(sent.at(-1)).toContain('resolve the pending items')
+})
+
+test('a bash() from the task before does not pull Claude back to it', async ($, on) => {
+  const notice = { command: 'make', code: 0, seconds: 600, output: 'built', file: '/tmp/p.log' }
+  let ended = (_: unknown) => {}
+  const { sent, clock, calls } = engine(on, c => {
+    if (c.script === 'repl.py wait') {
+      return new Promise(resolve => (ended = resolve))
+    }
+
+    if (c.script === 'repl.py collect') {
+      return { notices: [notice], pending: 0 }
+    }
+
+    return c.script === 'gate.py' ? passes : { output: '', error: null, pending: 1, commands: ['make'] }
+  })
+  await clock.advance(60 * 60_000)
+  await command($, 'objective', 'deliver the report')
+  await command($, 'autonomous', '')
+  await clock.settle()
+  await $.tool.call({ tool: 'mcp__prime__python', code: 'bash("make")' })
+  const evidence = [{ requirement: 'report', proof: 'report.md' }]
+  await $.tool.call({ tool: 'mcp__prime__objective', action: 'complete', evidence })
+  await endTurn($, clock)
+  await clock.advance(5 * 60_000)
+  await $.prompt.submit({ text: 'something else', origin: USER } as never)
+  const before = sent.length
+  ended({ state: 'ready' })
+  await clock.settle()
+  expect(calls.some(c => c.script === 'repl.py collect')).toBe(true)
+  expect(sent).toHaveLength(before)
+  const ui = await pane($, 'dock')
+  expect(await has(ui, /^Command: make$/)).toBe(true)
+  await ui.unmount()
 })

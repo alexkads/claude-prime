@@ -265,10 +265,11 @@ export function continueText(
   failed: Gate | undefined,
   a: Autonomous,
   isBackgroundBusy: boolean,
+  isUnchanged = false,
 ): string {
   return [
     m.prompt.continuation(a.rounds, a.limits.rounds),
-    failed ? m.prompt.gateFailed(failed, RETRIES + 1) : m.prompt.goOn,
+    failed ? m.prompt.gateFailed(failed, RETRIES + 1) : isUnchanged ? m.prompt.passedBefore : m.prompt.goOn,
     isBackgroundBusy && m.prompt.background,
     objectiveText(m, objective),
     m.prompt.noHuman,
@@ -402,9 +403,8 @@ export function bandText(
   background: readonly string[],
   budget: Budget | null,
 ): string {
-  const now = doing(log)
-  // The others have a part of their own while they matter.
-  const last = log.filter(x => x.result !== 'running' && (x.kind === 'python' || x.kind === 'command')).at(-1)
+  // Only a gate: a Python cell is part of the answer, and the answer already shows it.
+  const now = log.filter(x => x.result === 'running' && x.kind === 'gate').at(-1)
   const isOn = a !== null && a.phase !== 'stopped'
   const passed = gates.filter(g => g.passed === true).length
   const failed = gates.filter(g => g.passed === false).length
@@ -414,8 +414,7 @@ export function bandText(
     isActive(f) && m.band.flow(flowTitle(m, f.view)),
     gates.length > 0 && m.band.gates(passed, gates.length, failed),
     background.length > 0 && m.band.background(short(background.join(', '))),
-    objective && m.band.objective(objective.status, objective.text.replace(/\s+/g, ' ')),
-    !now && last && m.band.last(activityText(m, last)),
+    objective && objective.status !== 'completed' && m.band.objective(objective.status, objective.text.replace(/\s+/g, ' ')),
   ].filter(Boolean)
 
   const tokens = budget && budget.limit !== null ? [m.band.tokens(budgetText(m, budget))] : []
