@@ -4,7 +4,7 @@ import type { Activity, Approval, Autonomous, Budget, Card, CardBody, Flow, Gate
 export const LIMITS: Limits = { rounds: 3, turns: 12, minutes: 30, tokens: 80_000 }
 /** The limits of `/autonomous --pending`, which works through a list of items instead of one task. */
 export const PENDING_LIMITS: Limits = { rounds: 10, turns: 60, minutes: 120, tokens: 400_000 }
-/** What the question at the start of a session offers, next to no limit and to an amount that is typed. */
+/** Amounts offered when the limit of the session is reached, next to no limit and to an amount that is typed. */
 export const TOKEN_CHOICES = [200_000, 500_000, 1_000_000] as const
 const MIN_TOKENS = 1000
 const MAX_TOKENS = 1_000_000_000

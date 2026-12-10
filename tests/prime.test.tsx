@@ -1587,61 +1587,67 @@ const COSTS: TurnUsage = {
   model: 'm',
 }
 
-test('asks for the limit once, and again when the session reaches it', async ($, on) => {
-  const questions = person(on, ['muito', '100 mil', 'Mais 200 mil', 'Parar aqui', 'Sem limite'])
+test('never asks at the start, and asks only when the limit set by the person is reached', async ($, on) => {
+  const questions = person(on, ['muito', 'Mais 200 mil', 'Parar aqui'])
   engine(on, () => ({}), COSTS)
   mock.store(on)
   mock.env(on, {})
   on('settings.read', () => ({ value: { language: 'portuguese' } }) as never)
   on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
   await $.session.start({ source: 'startup', cwd: '/project' } as never)
-  expect(questions).toEqual([])
 
   await say($, 'oi')
-  // The first request repeats the context: only 1000 are new.
+  // The first request repeats the context: only 1000 are new. Nothing is asked, and the use is counted.
   expect(await request($, 'b1', 0)).toBe('ok')
-  expect(questions).toHaveLength(2)
-  expect(questions[1]).toContain('Isso não é uma quantidade')
-  expect((await command($, 'prime', 'tokens')).text).toContain('1k de 100k')
+  expect(questions).toEqual([])
+  expect((await command($, 'prime', 'tokens')).text).toContain('1k usados, sem limite')
+
+  expect((await command($, 'prime', 'tokens 100k')).text).toContain('1k de 100k')
 
   // A subagent counts everything, and reaches the limit.
   expect(await request($, 'b2', 0, 'a1')).toBe('ok')
-  expect(questions).toHaveLength(2)
+  expect(questions).toEqual([])
   expect(await request($, 'b1', 1)).toBe('ok')
-  expect(questions).toHaveLength(3)
-  expect(questions[2]).toContain('101k')
+  expect(questions).toHaveLength(2)
+  expect(questions[0]).toContain('101k')
+  expect(questions[1]).toContain('Isso não é uma quantidade')
   expect((await command($, 'prime', 'tokens')).text).toContain('201k de 301k')
 
   expect(await request($, 'b1', 2)).toBe('ok')
   // Two at the same time: one question, and neither goes to the model.
   const both = await Promise.all([request($, 'b1', 3), request($, 'b2', 1, 'a1')])
   expect(both.every(text => text.startsWith('[Prime] Parado'))).toBe(true)
-  expect(questions).toHaveLength(4)
+  expect(questions).toHaveLength(3)
   expect((await command($, 'prime', 'tokens')).text).toContain('301k de 301k')
 
-  // The next message asks again.
+  // The next message asks again, since the limit is still there; closing the question stops.
   await say($, 'continua')
-  expect(await request($, 'b3', 0)).toBe('ok')
-  expect(questions).toHaveLength(5)
+  expect(await request($, 'b3', 0)).toContain('[Prime]')
+  expect(questions).toHaveLength(4)
+  await command($, 'prime', 'tokens off')
+  await say($, 'continua')
+  expect(await request($, 'b3', 1)).toBe('ok')
+  expect(questions).toHaveLength(4)
   expect((await command($, 'prime', 'tokens')).text).toContain('sem limite')
 })
 
-test('closing the first question leaves the session without a limit, and /prime tokens sets one', async ($, on) => {
-  const questions = person(on, [null, null])
+test('/prime tokens checks what is typed, and off takes the limit away', async ($, on) => {
+  const questions = person(on, [null])
   const { toasts } = engine(on, () => ({}), COSTS)
   mock.store(on)
   await command($, 'prime', 'reset')
+  expect((await command($, 'prime', 'tokens')).text).toContain('/prime tokens 300k')
   await say($, 'hi')
   expect(await request($, 'c1', 0)).toBe('ok')
   expect(await request($, 'c1', 1)).toBe('ok')
-  expect(questions).toHaveLength(1)
-  expect(toasts.at(-1)).toContain('/prime tokens 300k')
+  expect(questions).toEqual([])
+  expect(toasts.some(t => t.includes('/prime tokens'))).toBe(false)
 
   expect((await command($, 'prime', 'tokens lots')).text).toContain('lots')
   expect((await command($, 'prime', 'tokens 50k')).text).toContain('101k')
   // Over the new limit: closing this question stops.
   expect(await request($, 'c1', 2)).toContain('[Prime]')
-  expect(questions).toHaveLength(2)
+  expect(questions).toHaveLength(1)
   await command($, 'prime', 'tokens off')
   expect(await request($, 'c1', 3)).toBe('ok')
 })
@@ -1677,7 +1683,7 @@ test('stopping at the limit also stops autonomous mode and pauses the flow', asy
   expect(questions).toHaveLength(1)
 })
 
-test('autonomous mode begins without the question', async ($, on) => {
+test('autonomous mode goes on without questions about tokens', async ($, on) => {
   const questions = person(on, [])
   const { clock } = engine(on, () => ({}), COSTS)
   mock.store(on)
@@ -1690,52 +1696,21 @@ test('autonomous mode begins without the question', async ($, on) => {
   expect((await command($, 'prime', 'tokens')).text).toContain('101k used, no limit')
 })
 
-test('with nobody to answer the work goes on, and a late answer still counts', async ($, on) => {
-  let choose = (_: string) => {}
-  const { clock, toasts } = engine(on, () => ({}), COSTS)
-  mock.store(on)
-  on('tool.call', { tool: 'AskUserQuestion' }, async (_, e) => {
-    const { question } = (e as unknown as { questions: { question: string }[] }).questions[0]!
-    const answer = await new Promise<string>(resolve => (choose = resolve))
-
-    return { result: { questions: [], answers: { [question]: answer } } } as never
-  })
-  await command($, 'prime', 'reset')
-  await say($, 'hi')
-  let isAnswered = false
-  const first = request($, 'l1', 0).then(text => {
-    isAnswered = true
-
-    return text
-  })
-  await clock.advance(59_000)
-  expect(isAnswered).toBe(false)
-  await clock.advance(1000)
-  expect(await first).toBe('ok')
-  expect(toasts.at(-1)).toContain('/prime tokens 300k')
-  expect((await command($, 'prime', 'tokens')).text).toContain('no limit')
-
-  choose('200k')
-  await clock.settle()
-  expect((await command($, 'prime', 'tokens')).text).toContain('1k of 200k')
-})
-
-test('the limit comes back with the session, and another session is asked', async ($, on) => {
-  const questions = person(on, ['200k', '500k'])
+test('the limit comes back with the session, and another session has none', async ($, on) => {
+  const questions = person(on, [])
   const { pick, open } = await processes($, on, () => ({}))
+  await command($, 'prime', 'tokens 200k')
   await say($, 'hi')
   await request($, 'e1', 0)
-  expect(questions).toHaveLength(1)
   await open('s2')
-  expect((await command($, 'prime', 'tokens')).text).toContain('No limit yet')
+  expect((await command($, 'prime', 'tokens')).text).toContain('No limit')
   expect(await open('s1')).toContain('Tokens of the session: 0 of 200k')
   await say($, 'hi')
   await request($, 'e2', 0)
-  expect(questions).toHaveLength(1)
   pick('s3')
   await say($, 'hi')
   await request($, 'e3', 0)
-  expect(questions).toHaveLength(2)
+  expect(questions).toEqual([])
 })
 
 const kept = (calls: Call[]) => calls.filter(c => c.script === 'metrics.py' && c.request.op === 'record').map(c => c.request)
@@ -1807,7 +1782,6 @@ test('the metrics have what happened, and no text of the person', async ($, on) 
 })
 
 test('the metrics keep each end of a flow once, and the choices about the limit of tokens', async ($, on) => {
-  person(on, ['200k'])
   const { calls, clock } = engine(on, c => {
     if (c.script !== 'flow.py') {
       return {}
@@ -1823,6 +1797,7 @@ test('the metrics keep each end of a flow once, and the choices about the limit 
   await command($, 'prime', 'metrics on')
   await say($, 'hi')
   await request($, 'm1', 0)
+  await command($, 'prime', 'tokens 200k')
   await command($, 'flow', 'run sample')
   await command($, 'flow', 'stop')
   await command($, 'flow', 'stop')
