@@ -161,16 +161,14 @@ A gate passes when the command exits with code 0. In a Git project, a gate that 
 
 ### Limit of tokens of the session
 
-In your first message, before Claude begins, Prime asks how many new tokens the session may use. Choose one of the amounts, type another, such as `300k`, or choose no limit. If you close the question, the session has no limit.
+Prime does not ask anything about tokens: the session begins with no limit, and the work goes on by itself. If you want one, set it at any time with `/prime tokens 300k`, and take it away with `/prime tokens off`.
 
-Nobody has to be there: with no answer in 1 minute, the work goes on with no limit, and an answer that comes later counts from then on. If the session begins with `/autonomous`, which has its own limit of tokens, there is no question. `/prime tokens 300k` sets a limit at any time.
-
-It counts the conversation, the subagents, autonomous mode and the flows. When the session gets to the limit, Prime asks again before anything else goes to Claude:
+It counts the conversation, the subagents, autonomous mode and the flows. When the session gets to the limit you set, Prime asks before anything else goes to Claude:
 
 - **More tokens, or no limit**: the work goes on from where it was.
-- **Stop here**, or closing the question: the answer ends there, autonomous mode stops and the flow waits for `/flow resume`. In your next message, Prime asks again.
+- **Stop here**, or closing the question: the answer ends there, autonomous mode stops and the flow waits for `/flow resume`. In your next message, Prime asks again, until you raise the limit or take it away.
 
-The last answer from Claude, and those of subagents working at the same time, run to their end, so usage can go a little over the limit. The line above the prompt and the panel show how much is used. The limit comes back when you open the same session again. With `claude -p` nobody can answer, so there is no question.
+The last answer from Claude, and those of subagents working at the same time, run to their end, so usage can go a little over the limit. The line above the prompt and the panel show how much is used. The limit comes back when you open the same session again.
 
 New tokens are the ones explained below. They are not the price of the session: what is only sent again costs less, but it also counts toward the limits of your account.
 
@@ -249,7 +247,7 @@ To know whether a version of the mod works better than the one before, turn on t
 - **Gates and the Python steps of a flow run without asking for permission.** That is why only you can start them.
 - **The objective and the gates are kept on your computer**, in the Claude Code folder (`~/.claude/plugins/store`), in a file that only your user can read. They are never read from the project, so a repository cannot bring a gate with it. Whoever can write in that folder can also change the code of your mods: do not give Claude permission to write there.
 - **A flow that comes from the project only runs after you approve it.** `/flow run` shows its steps, its files and what changed since your last approval, with a button that approves exactly those files and runs the flow. When a file cannot be shown whole, there is no button: read the folder in `.claude/flows` and use `/flow approve <name>`. If any file of the flow changes, it needs your approval again. The approval covers the folder of the flow, not other files of the project that its Python imports.
-- **Autonomous mode and flows spend tokens from your account**, like any conversation. Start with the default limits, and with a limit of tokens for the session.
+- **Autonomous mode and flows spend tokens from your account**, like any conversation. Start with the default limits; if you want a cap for the whole session, use `/prime tokens`.
 - **The mod never sends usage data.** It also keeps none, unless you turn on the [metrics](#metrics), which stay on your computer. It only uses the internet to install, to update and, on the first flow, to download its program from the releases of this repository. The mod only runs it if it matches the SHA-256 that came with the mod.
 
 ## Common problems

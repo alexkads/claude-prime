@@ -55,11 +55,11 @@ Why in `$.store`: it is a file of the mod in the folder of Claude Code, outside 
 
 ## The limit of tokens
 
-The hook on `turn.step` runs before each request to the model, of the conversation and of every subagent. That is where `mayAskModel` asks for the limit, the first time after the person sends something, and asks again when it is reached. If they choose to stop, the hook answers in place of the model and no request is sent.
+The hook on `turn.step` runs before each request to the model, of the conversation and of every subagent. That is where `mayAskModel` checks the limit. There is no question at the start: a session has no limit until the person sets one with `/prime tokens`, so the work never waits for somebody who may not be there. The first request only creates `budget` with no limit, so that what is used is counted from then on.
 
-The first question holds the work for at most `ANSWER_WAIT`, and is not asked in autonomous mode, since there may be nobody to answer. `$.ui.ask` cannot be cancelled: the question stays open, and `chooseLimit` still takes a late answer. The question of a limit that was reached has no such time: the person chose that limit, and going on would break it.
+When a limit set by the person is reached, `askForMore` asks with no time to wait: the person chose that limit, and going on would break it. If they choose to stop, the hook answers in place of the model and no request is sent.
 
-The limit and what was used are in `budget`, in the state of the session, and in `$.store`, in the key `tokens:<session>`, saved at the end of each turn. They are apart from the objective and the gates because almost every session has a limit, and the mod only keeps the last 100 of each.
+The limit and what was used are in `budget`, in the state of the session, and in `$.store`, in the key `tokens:<session>`, saved at the end of each turn. They are apart from the objective and the gates because every session that sends something has one, and the mod only keeps the last 100 of each.
 
 ## The metrics
 

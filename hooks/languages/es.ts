@@ -277,8 +277,6 @@ export const es: Messages = {
   tokens: {
     title: 'Tokens de la sesión',
     header: 'Tokens',
-    question:
-      '¿Cuántos tokens nuevos puede gastar esta sesión? Cuenta la conversación, los subagentes y los flujos. Al llegar ahí, Prime se detiene y pregunta. Para otra cantidad, escríbela: 300 mil, por ejemplo. Sin respuesta en 1 minuto, el trabajo sigue sin límite.',
     amount: n => (n < 1_000_000 ? `${n / 1000} mil` : n === 1_000_000 ? '1 millón' : `${n / 1_000_000} millones`),
     noLimit: 'Sin límite',
     notUnderstood: question => `Eso no es una cantidad de tokens. Escribe algo como 300 mil o 1,5M. ${question}`,
@@ -288,11 +286,10 @@ export const es: Messages = {
     stopHere: 'Parar aquí',
     stopped:
       '[Prime] Detenido: esta sesión llegó al límite de tokens, y el trabajo puede estar incompleto. Envía un mensaje para decidir de nuevo, o cambia el límite con /prime tokens 500k.',
-    notChosen: 'Esta sesión no tiene límite de tokens. Para definir uno: /prime tokens 300k',
     unlimited: used => `${used} usados, sin límite`,
     line: text => `Tokens de la sesión: ${text}`,
     howToChange: 'Para cambiar el límite: /prime tokens 500k, o /prime tokens off.',
-    notAsked: 'Todavía sin límite. Prime pregunta en tu primer mensaje.',
+    notAsked: 'Sin límite. Para definir uno: /prime tokens 300k',
     unknown: text => `"${text}" no es una cantidad de tokens. Usa /prime tokens 300k, o /prime tokens off.`,
   },
 
